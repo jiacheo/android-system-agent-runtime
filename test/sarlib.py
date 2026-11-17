@@ -55,14 +55,30 @@ def probe(pkg, req, mode="raw", timeout=60, wait=True):
     rid = uuid.uuid4().hex[:10]
     b64 = base64.b64encode(json.dumps(req).encode()).decode()
     sh("am start --activity-single-top --activity-clear-top -n %s/org.sar.probe.Probe --es rid %s --es b64 %s --es mode %s >/dev/null" % (pkg, rid, b64, mode))
+    keep_unfrozen(pkg)
+    _rid_pkg[rid] = pkg
     if not wait:
         return rid
     return result(rid, timeout)
 
 
+_rid_pkg = {}
+
+
+def keep_unfrozen(pkg):
+    """The probe moves itself to the background while its request runs (an app that left), and Android's cached-app
+    freezer would then stop it after a few seconds: a reply arriving later sits unread until the next am start. The
+    probe is a test driver, so keep it unfrozen for its process lifetime (Android 14+: am unfreeze --sticky)."""
+    sh("am unfreeze --sticky %s >/dev/null 2>&1" % pkg)
+
+
 def result(rid, timeout=60):
     end = time.time() + timeout
+    pkg, n = _rid_pkg.get(rid), 0
     while time.time() < end:
+        n += 1
+        if pkg and n % 5 == 0:
+            keep_unfrozen(pkg)  # covers a probe process that was (re)started for this request
         out = adb("logcat", "-d", "-v", "raw", "-s", "SARPROBE", check=False)
         parts = {}
         whole = None
@@ -82,7 +98,30 @@ def result(rid, timeout=60):
             except ValueError:
                 pass  # parts still arriving
         time.sleep(0.5)
-    raise TimeoutError("no reply for %s" % rid)
+    # Leave evidence of what the runtime was doing: sard's goroutine stacks (SIGUSR1), then wait for a late reply.
+    sh("kill -USR1 $(pidof sard)")
+    time.sleep(1.5)
+    dump = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "stall-%s.txt" % rid)
+    os.makedirs(os.path.dirname(dump), exist_ok=True)
+    with open(dump, "wb") as f:
+        f.write(adb_bytes("exec-out", "cat", "/data/sar/sard-stacks.txt"))
+        f.write(b"\n---- sard.log tail ----\n" + adb_bytes("exec-out", "tail", "-60", "/data/sar/sard.log"))
+        # is the waiting app frozen by Android's cached-app freezer (its reply would then wait for the next am start)?
+        f.write(b"\n---- probe processes ----\n" + adb_bytes(
+            "exec-out", "sh", "-c", "dumpsys activity processes | grep -E 'ProcessRecord.*org.sar.probe|mFrozen|isFrozen|curProcState|setProcState' | grep -B1 -A3 org.sar.probe | head -40"))
+        f.write(b"\n---- freezer log ----\n" + adb_bytes(
+            "exec-out", "sh", "-c", "logcat -d -b all | grep -iE 'freez' | grep -i probe | tail -20"))
+    late = None
+    for _ in range(120):
+        out = adb("logcat", "-d", "-v", "time", "-s", "SARPROBE", check=False)
+        hit = [l for l in out.splitlines() if (" %s " % rid) in l or (" %s#" % rid) in l]
+        if hit:
+            late = hit[0][:200]
+            break
+        time.sleep(1)
+    with open(dump, "ab") as f:
+        f.write(("\n---- late reply ----\n%s\n" % late).encode())
+    raise TimeoutError("no reply for %s (stacks: %s; late reply: %s)" % (rid, dump, late))
 
 
 def install(apk, *flags):

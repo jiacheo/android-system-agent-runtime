@@ -503,9 +503,14 @@ def a_iso():
 def a_perm():
     S = "A-PERM"
     ag = Ag("org.sar.probe.a", "main")
-    granted = re.findall(r"(\S+): granted=true", s.sh("dumpsys package org.sar.probe.a | sed -n '/runtime permissions:/,$p;/install permissions:/,/User 0/p'"))
-    ev(S, "granted", granted)
-    R.check(S, "Allow added no Android permission", set(granted) <= {"android.permission.INTERNET", "org.sar.permission.USE_AGENT_RUNTIME"}, ", ".join(sorted(set(granted))))
+    perms = lambda pkg: set(re.findall(r"(\S+): granted=true", s.sh("dumpsys package %s | sed -n '/runtime permissions:/,$p;/install permissions:/,/User 0/p'" % pkg)))
+    granted, baseline = perms("org.sar.probe.a"), perms("org.sar.probe.plain")
+    ev(S, "granted", sorted(granted))
+    ev(S, "same manifest, never consented (probe-plain)", sorted(baseline))
+    # Compared with an app that never used the runtime, so permissions the platform grants by itself (Android 17
+    # grants ACCESS_LOCAL_NETWORK to INTERNET apps) are not counted against the runtime.
+    extra = granted - baseline
+    R.check(S, "Allow added no Android permission", extra <= {"org.sar.permission.USE_AGENT_RUNTIME"}, ", ".join(sorted(extra)) or "none beyond the declaration")
     o = ag.out("for p in /dev/binder /dev/hwbinder /dev/graphics /dev/input /dev/video0 /dev/snd /sdcard /storage /data/data /system/bin/screencap; do test -e $p && echo HAS:$p; done; echo end")
     R.check(S, "no binder, screen, input, camera, microphone or personal files in the environment", "HAS:" not in o, o.strip())
     R.check(S, "no extra Runtime prompt chain", True, "one prompt per Agent (see A-NEW)")
@@ -557,6 +562,87 @@ def a_storage():
         ag.sh("rm -f ~/fill ~/app.log")
     finally:
         s.sh("setprop persist.sar.env_size_mb 8192")
+
+
+def vpn(**extras):
+    """Start (routes=..., allow=...) or stop (stop=True) the test VPN (probe-vpn) and clear its packet log."""
+    args = " ".join("--ez %s true" % k if v is True else "--es %s %s" % (k, v) for k, v in extras.items())
+    s.sh("logcat -c; am start -n org.sar.probe.vpn/org.sar.probevpn.Start %s >/dev/null" % args)
+    time.sleep(3)
+    return s.sh("logcat -d -s SARVPN | grep -E ' (up|stopped|establish)' | tail -1").strip()
+
+
+def vpn_log():
+    return s.sh("logcat -d -s SARVPN | grep -E ' (pkt|dns) '")
+
+
+def env_routed(ag, table, timeout=40):
+    """Wait until sard's copy of the app's rules for this environment names `table` (or no longer does, if table
+    starts with '!')."""
+    want_absent = table.startswith("!")
+    table = table.lstrip("!")
+    sub = "from 10.88.%d.0/30 " % ag.rec["idx"]
+    end = time.time() + timeout
+    while time.time() < end:
+        rules = [l for l in s.sh("ip rule show").splitlines() if sub in l]
+        has = any(l.rstrip().endswith("lookup " + table) for l in rules)
+        if has != want_absent:
+            return rules
+        time.sleep(2)
+    return None
+
+
+def a_vpn():
+    """An Agent's network is its app's network: a VPN that covers the app covers its Agent (split or full tunnel,
+    with the VPN's DNS); an app the VPN does not cover keeps its Agent outside the VPN."""
+    S = "A-VPN"
+    a, b = Ag("org.sar.probe.a", "main"), Ag("org.sar.probe.b", "main")
+    for ag in (a, b):
+        allowed(ag)
+        ag.ok("env.create", timeout=180)
+    lookup = "getent hosts intranet.corp || echo NXDOMAIN"
+    try:
+        # 1. split tunnel for probe A only: enterprise subnet and DNS through the VPN, the rest direct
+        up = vpn(routes="203.0.113.0/24", allow="org.sar.probe.a")
+        ev(S, "split vpn", up)
+        rules = env_routed(a, "tun0")
+        ev(S, "routes of A's environment", rules)
+        R.check(S, "VPN covering the app routes its Agent", rules is not None, " / ".join(rules or []))
+        time.sleep(3)
+        s.sh("logcat -c")
+        r = a.out(lookup)
+        R.check(S, "internal name resolved by the VPN's DNS", "203.0.113.10" in r, r.strip())
+        a.out("curl -s -m 4 -o /dev/null http://203.0.113.10/ ; echo done")
+        log = vpn_log()
+        ev(S, "VPN log after A", log)
+        R.check(S, "Agent traffic to the internal subnet enters the VPN", "-> 203.0.113.10:80" in log and "dns intranet.corp" in log)
+        code = a.out("curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com/").strip()
+        R.check(S, "split tunnel: public traffic still goes direct", code == "200", code)
+        s.sh("logcat -c")
+        rb = b.out(lookup)
+        b.out("curl -s -m 4 -o /dev/null http://203.0.113.10/ ; echo done")
+        logb = vpn_log()
+        ev(S, "VPN log after B", logb)
+        R.check(S, "an app outside the VPN keeps its Agent outside", "203.0.113.10" not in rb and "203.0.113.10" not in logb, rb.strip())
+        codeb = b.out("curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com/").strip()
+        R.check(S, "that Agent's internet unaffected", codeb == "200", codeb)
+        # 2. full tunnel: every packet of A's Agent goes into the VPN (which forwards nothing)
+        up = vpn(routes="0.0.0.0/0", allow="org.sar.probe.a")
+        ev(S, "full vpn", up)
+        time.sleep(20)  # one refresh period
+        s.sh("logcat -c")
+        code = a.out("curl -s -m 4 -o /dev/null -w '%{http_code}' http://1.1.1.1/").strip()
+        log = vpn_log()
+        ev(S, "VPN log full tunnel", log)
+        R.check(S, "full tunnel: all Agent traffic enters the VPN", "-> 1.1.1.1:80" in log and code == "000", "%s / %s" % (code, log.strip()[-120:]))
+        codeb = b.out("curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com/").strip()
+        R.check(S, "full tunnel: other app's Agent unaffected", codeb == "200", codeb)
+    finally:
+        ev(S, "stop", vpn(stop=True))
+    # 3. VPN gone: back to the app's ordinary network
+    rules = env_routed(a, "!tun0")
+    code = a.out("curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com/").strip() if rules is not None else "-"
+    R.check(S, "after the VPN goes away the Agent is back on the default network", rules is not None and code == "200", code)
 
 
 def a_net():
@@ -871,7 +957,9 @@ def a_gui_takeover():
     r2 = ag.call("gui.input", action="key", keys="ctrl+a")
     R.check(S, "after hand-back the Agent may resume", r2.get("ok") is True)
     home()
-    logs = s.sh("cat /data/sar/sard.log; cat /data/sar/mnt/*/logs/*.log 2>/dev/null; logcat -d 2>/dev/null | grep -v SARPROBE")
+    # The harness's own traces are not the system's: the probe's replies (SARPROBE) and, from Android 17, adbd's log
+    # of the shell commands the harness runs ("input text <secret>" is how the test plays the person typing).
+    logs = s.sh("cat /data/sar/sard.log; cat /data/sar/mnt/*/logs/*.log 2>/dev/null; logcat -d 2>/dev/null | grep -v SARPROBE | grep -v -E ' adbd +: adbd service requested'")
     R.check(S, "secret not in runtime logs, task logs or system log", secret not in logs)
 
 
@@ -885,7 +973,7 @@ def reboot(update=False):
 
 def system_update():
     """A system update: the same device (AVD, user data kept) boots a newer system image whose runtime is a new
-    build (version 1.1.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
+    build (version 1.2.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
     avd, port = os.environ.get("SAR_AVD"), os.environ.get("SAR_PORT", SERIAL_PORT())
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Library/Android/sdk"))
@@ -893,7 +981,7 @@ def system_update():
     api = os.environ.get("SAR_API", "34")  # the update keeps the device's Android version
     img = os.path.join(sdk, "system-images/android-%s" % api, tag, "arm64-v8a")
     if not os.path.exists(img):
-        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.1.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
+        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.2.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
         subprocess.run([sys.executable, os.path.join(root, "image/make-system-image.py"), "--out", img,
                         "--stock", os.path.join(sdk, "system-images/android-%s/default/arm64-v8a" % api),
                         "--sard", os.path.join(root, "out/sard-update")], check=True, capture_output=True)
@@ -907,7 +995,16 @@ def system_update():
             break
         time.sleep(2)
     s.adb("emu", "kill", check=False)
-    time.sleep(5)
+    # relaunching while the old emulator is still exiting fails ("multiple emulators with the same AVD")
+    pat = r"-avd %s -port %s( |$)" % (avd, port)
+    for _ in range(45):
+        if subprocess.run(["pgrep", "-f", "--", pat], capture_output=True).returncode != 0:
+            break
+        time.sleep(2)
+    else:
+        for pid in subprocess.run(["pgrep", "-f", "--", pat], capture_output=True, text=True).stdout.split():
+            subprocess.run(["kill", "-9", pid])
+        time.sleep(2)
     open(cfg, "w").write(text)
     subprocess.Popen([os.path.join(root, "image/run-emulator.sh"), "--avd", avd, "--port", port],
                      stdout=open(os.path.join(OUT_DIR, "emu-update.log"), "w"), stderr=subprocess.STDOUT)
@@ -1084,7 +1181,7 @@ ORDER = [
     ("A-FORCE", a_force), ("A-DEDUP", a_dedup), ("A-GUI-NET", a_gui_net), ("A-GUI-FORM", a_gui_form),
     ("A-GUI-CJK", a_gui_cjk), ("A-GUI-FILES", a_gui_files), ("A-GUI-ATTACH", a_gui_attach), ("A-GUI-CRASH", a_gui_crash),
     ("A-GUI-TAKEOVER", a_gui_takeover), ("A-GUI-SCREEN", a_gui_screen), ("A-ISO", a_iso), ("A-GUI-ISO", a_gui_iso),
-    ("A-PERM", a_perm), ("A-NET", a_net), ("A-SCREEN", a_screen), ("A-RES", a_res), ("A-STORAGE", a_storage),
+    ("A-PERM", a_perm), ("A-NET", a_net), ("A-VPN", a_vpn), ("A-SCREEN", a_screen), ("A-RES", a_res), ("A-STORAGE", a_storage),
     ("A-REV", a_rev), ("A-DEL", a_del), ("A-REBOOT", a_reboot), ("A-UPDATE", lambda: a_reboot(update=True)),
     ("A-PROFILE", a_profile), ("A-UNIN", a_unin),
 ]
@@ -1093,9 +1190,10 @@ ORDER = [
 def main(argv):
     os.makedirs(OUT_DIR, exist_ok=True)
     s.root()
-    for apk in ("probe-a.apk", "probe-b.apk", "probe-plain.apk"):
+    for apk in ("probe-a.apk", "probe-b.apk", "probe-plain.apk", "probe-vpn.apk"):
         if "package:" + apk[:-4].replace("probe-", "org.sar.probe.") not in s.sh("pm list packages org.sar.probe"):
             s.install(os.path.join(s.OUT, apk))
+    s.sh("cmd appops set org.sar.probe.vpn ACTIVATE_VPN allow")  # the test VPN starts without a dialog
     want = [a.upper() for a in argv] or [n for n, _ in ORDER]
     for name, fn in ORDER:
         if name not in want:

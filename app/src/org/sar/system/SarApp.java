@@ -74,6 +74,37 @@ public class SarApp extends Application {
         }, f, Context.RECEIVER_EXPORTED);
 
         new Thread(this::channelLoop, "sar-channel").start();
+        watchNetworks();
+    }
+
+    private final Runnable netChanged = () -> new Thread(() -> {
+        try { Sard.op("sys.netchanged"); } catch (Exception e) { Log.i(TAG, "netchanged: " + e.getMessage()); }
+    }).start();
+
+    /**
+     * Tells sard when a network appears, goes or changes (Wi-Fi, cellular, a VPN), so Agents follow their apps'
+     * networks at once instead of at the next periodic refresh. Bursts are coalesced (500 ms).
+     */
+    private void watchNetworks() {
+        android.net.NetworkRequest any = new android.net.NetworkRequest.Builder()
+                .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                .build();
+        android.net.ConnectivityManager.NetworkCallback cb = new android.net.ConnectivityManager.NetworkCallback() {
+            private void changed() {
+                main.removeCallbacks(netChanged);
+                main.postDelayed(netChanged, 500);
+            }
+            @Override public void onAvailable(android.net.Network n) { changed(); }
+            @Override public void onLost(android.net.Network n) { changed(); }
+            @Override public void onLinkPropertiesChanged(android.net.Network n, android.net.LinkProperties lp) { changed(); }
+        };
+        try {
+            getSystemService(android.net.ConnectivityManager.class).registerNetworkCallback(any, cb);
+        } catch (Exception e) {
+            Log.w(TAG, "network callback: " + e);
+        }
     }
 
     static void changed() { for (Runnable r : listeners) r.run(); }
@@ -91,7 +122,8 @@ public class SarApp extends Application {
                 String line;
                 while ((line = r.readLine()) != null) {
                     JSONObject m = new JSONObject(line);
-                    if (m.has("req")) answer(m);
+                    if ("dns".equals(m.optString("req"))) answerDns(m);
+                    else if (m.has("req")) answer(m);
                     else if (m.has("evt")) event(m);
                 }
             } catch (Exception e) {
@@ -114,6 +146,32 @@ public class SarApp extends Application {
     }
 
     /** "resolve": identity facts the daemon cannot read itself. */
+    /**
+     * "dns": the IPv4 DNS servers of every network, by interface name (wlan0, rmnet_data0, tun0, ...). sard routes
+     * each environment like its app and gives it the resolvers of the networks on that route (a VPN's first). The
+     * framework is the only reliable source: sard itself cannot read ConnectivityService.
+     */
+    private void answerDns(JSONObject m) {
+        JSONObject res = new JSONObject();
+        try {
+            res.put("rid", m.optInt("rid"));
+            JSONObject links = new JSONObject();
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            for (android.net.Network n : cm.getAllNetworks()) {
+                android.net.LinkProperties lp = cm.getLinkProperties(n);
+                if (lp == null || lp.getInterfaceName() == null) continue;
+                org.json.JSONArray list = new org.json.JSONArray();
+                for (java.net.InetAddress a : lp.getDnsServers())
+                    if (a instanceof java.net.Inet4Address) list.put(a.getHostAddress());
+                links.put(lp.getInterfaceName(), list);
+            }
+            res.put("links", links);
+        } catch (Exception e) {
+            try { res.put("error", String.valueOf(e)); } catch (Exception ignored) { }
+        }
+        reply(res);
+    }
+
     private void answer(JSONObject m) {
         JSONObject res = new JSONObject();
         try {

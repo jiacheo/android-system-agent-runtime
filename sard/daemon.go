@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,6 +123,17 @@ func daemonMain() {
 		d.mu.Unlock()
 		syscall.Sync()
 		os.Exit(0)
+	}()
+	// diagnostics: SIGUSR1 writes every goroutine's stack to sard-stacks.txt and keeps running
+	usr1 := make(chan os.Signal, 1)
+	signal.Notify(usr1, syscall.SIGUSR1)
+	go func() {
+		for range usr1 {
+			buf := make([]byte, 8<<20)
+			n := runtime.Stack(buf, true)
+			os.WriteFile(filepath.Join(dataDir, "sard-stacks.txt"), buf[:n], 0600)
+			logf("goroutine stacks written (%d bytes)", n)
+		}
 	}()
 	d.recoverAfterStart()
 	go d.housekeeping()

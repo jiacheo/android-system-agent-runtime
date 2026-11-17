@@ -16,7 +16,7 @@ hosted by the system. After one system prompt ("Allow *App* to run an Agent?"), 
 > this on a phone you rely on.
 
 Everything here was built and accepted on the Android emulator (37.2) with images made from the AOSP Android 14,
-15 and 16 arm64 `default` emulator images; one build passed the full acceptance suite, 166 checks across 31
+15, 16 and 17 arm64 `default` emulator images; one build passed the full acceptance suite, 175 checks across 32
 scenarios, on each, from a factory reset. The runtime is part of the system image: it survives a factory reset, the
 device stays SELinux-enforcing, and no developer overlay is involved. Where it fits and what was tested is in
 [Compatibility](#compatibility); the runs and their limits are in [ACCEPTANCE.md](ACCEPTANCE.md). Requirement IDs
@@ -40,7 +40,7 @@ flowchart LR
   subgraph Env["One Agent environment (per registered Agent)"]
     V1["Agent view: uid 5000+2n (OEM system AID block)<br/>base ro+nosuid · /home/agent (own ext4 volume) · own /proc (hidepid) · /run/sar/sar.sock"]
     V2["GUI view: uid 5001+2n<br/>Xvfb (no TCP, no abstract socket, cookie) · Chromium (setuid sandbox)"]
-    N["own network namespace<br/>10.88.n.2 → NAT; no route to other environments or phone services"]
+    N["own network namespace<br/>10.88.n.2 → NAT out the app's own route (VPN included)<br/>no route to other environments or phone services"]
   end
   D --> V1 & V2
   V1 --- N
@@ -59,7 +59,7 @@ flowchart LR
 | SDK | `sdk/java/org/sar/client/AgentRuntime.java` | One-file client for apps (detect, register, consent, exec, stream, tasks, sessions, GUI, connect, expose) |
 | Image build | `image/` | `make-system-image.py` writes the runtime into the `system` and `product` partitions of the stock AOSP image (a new system-image directory); `create-avd.sh`, `run-emulator.sh`; developer loop on a running emulator: `build-image.sh`, `update-runtime.sh` (writable-system overlay) |
 | AOSP tree | `Android.bp`, `aosp/` | Soong modules, product makefile, kernel fragment for a real device build (not built here: AOSP needs a Linux x86_64 host) |
-| Tests | `test/`, `probe/` | Probe apps, acceptance suite (`acceptance.py`), clean run from a factory reset (`clean-run.sh`), UI screenshots (`ui_tour.py`) |
+| Tests | `test/`, `probe/`, `probe-vpn/` | Probe apps and a test VPN (`probe-vpn`: a real `VpnService` with configurable routes, allowed apps and DNS), acceptance suite (`acceptance.py`), clean run from a factory reset (`clean-run.sh`), UI screenshots (`ui_tour.py`) |
 | Example | `examples/skybot/` | End-to-end and demo-recording scripts for SkyBot, an app built on the runtime |
 
 ## How it works
@@ -67,6 +67,15 @@ flowchart LR
 - **Zero configuration (FR-UX-01..03, FR-GUI-01).** The userland, display server, browser and fonts ship in a read-only partition; first use downloads nothing and works offline. The only user step is the system prompt.
 - **Identity (FR-ISO-03/05, FR-UNIN-03, FR-USER-01).** The daemon reads the caller's UID from the socket (`SO_PEERCRED`); the system app resolves it to package and signing-certificate SHA-256. Agent id = hash(user, package, certificate, agent name). A supplied id or name never selects another app's Agent. A new signer or another Android user is a different Agent.
 - **Isolation (FR-ISO-*, FR-GUI-11).** Each environment has two Linux UIDs of its own (Agent, GUI; from the OEM-reserved system AID block, `persist.sar.uid_base`, default 5000, see [Compatibility](#compatibility)), its own ext4 volume (in the user's credential-encrypted storage), its own mount, UTS and network namespaces, its own `/dev/pts` and `/dev/shm`, and `/proc` mounted `hidepid=invisible`. Environments and the phone's own services are unreachable over the network (`FORWARD`/`INPUT` drop). The display listens only on a filesystem socket inside the GUI view, so Agents reach it only through the contract. That is how takeover, pause and revoke block Agent input. No binder, framebuffer, input, camera, audio or personal storage exists inside an environment.
+- **Network: the same as the app's (FR-ENV-06).** An environment gets the network only if its app holds `INTERNET`.
+  Its traffic leaves through the phone's own connection, NAT-ed, and goes wherever the app's own traffic goes:
+  `sard` copies, for each environment, the policy-routing rules Android applies to the app's UID (a VPN that covers
+  the app, full or split tunnel; a per-app default network; then the device's default network), in Android's order,
+  keyed on the environment's subnet. The system app reports every network change (Wi-Fi, cellular, a VPN coming or
+  going), so the copy follows at once; a 15 s refresh is the fallback. Its resolvers are those networks' DNS servers, a
+  VPN's first, as the framework reports them through the system app. An app outside a VPN keeps its Agent outside
+  too. `persist.sar.net_mode=default` makes environments follow only the device's default network. Nothing can
+  connect into an environment; the app reaches its own environment through `connect` / `expose`.
 - **Hosted, continuous execution (FR-RUN-*).** Work runs as children of `sard` in its own cgroup, never in an app's process or cgroup, so the app freezer, recents dismiss and process death don't touch it. `sard` holds a wake lock while any hosted work is live. Force stop (`ACTION_PACKAGE_RESTARTED`) is an intentional stop with no automatic restart. Emergency low battery and overheating pause visibly and resume when the condition clears.
 - **Recovery (FR-REC-*).** Volumes mount only after the user unlocks (CE storage). After a restart, live processes and pages are marked interrupted. Tasks registered with `recovery: rearm` start once more with the same key and `SAR_TASK_RESUMED=1`. Nothing else is replayed. Create, task start (by key) and GUI start are idempotent. Task logs are bounded ring files (2 MB plus rotation, with a dropped-bytes count).
 - **Graphical session (FR-GUI-*).** Each environment runs one Xvfb and one Chromium as its GUI user. Contract operations cover windows, PNG frames, click, drag, scroll, keys and text (CJK through per-character keycode mapping), plus open URL and stop. Display crash and browser crash are distinct states. Takeover is exclusive, and the person's input is never logged.
@@ -102,37 +111,41 @@ framework-only system APK with no AndroidX:
 SAR is part of the operating system, so it goes wherever you build and sign the system image yourself: the
 emulator, a custom ROM, or a device maker's build. It cannot be added to a retail phone with a locked bootloader.
 
-**Tested.** One build (runtime 1.1.0) passed the full acceptance suite (166 checks, 0 failed) on each of these, from a
-factory reset, SELinux enforcing ([ACCEPTANCE.md](ACCEPTANCE.md), "Results by Android version"):
+**Tested.** One build (runtime 1.2.0) passed the full acceptance suite (175 checks across 32 scenarios, including the
+VPN scenario) on each of these, from a factory reset, SELinux enforcing ([ACCEPTANCE.md](ACCEPTANCE.md), "Results by
+Android version"):
 
 | Android | Stock AOSP emulator image | Kernel | Memory cgroup | Notes |
 |---|---|---|---|---|
 | 14 (API 34) | `arm64-v8a-34_r04`, `UE1A.230829.036.A1` | GKI 6.1.23 | v1 (`/dev/memcg`) | first target; the SkyBot demo below was recorded here |
 | 15 (API 35) | `arm64-v8a-35_r02`, `AE3A.240806.019` | GKI 6.6.30 | v1 | netd's `BACKGROUND` firewall chain is on (see below) |
 | 16 (API 36) | `arm64-v8a-36_r02`, `BE2A.250530.026.D1` | GKI 6.6.66 | v2 (`/sys/fs/cgroup`) | ships empty product policy files, merged into |
+| 17 (API 37) | `arm64-v8a-37.0_r06`, `CE2A.260420.051.A3` | GKI 6.12.81 | v2 | no runtime change needed; new `ACCESS_LOCAL_NETWORK` permission (see the risks) |
 
-All three: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-base.img`.
+All four: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-base.img`.
 
 **What the runtime adapts to by itself.**
 - **Environment UIDs** come from Android's OEM-reserved system AID block (default 5000+2n, `persist.sar.uid_base`).
   netd's eBPF firewall lets system UIDs through its allow-list chains, including the `BACKGROUND` chain Android 15
   turned on; app-range UIDs that ActivityManager never tracks would lose their network. Workspaces created by runtime
   1.0 (70000+2n) are re-owned once on mount.
+- **Network egress** follows each app's own routing rules as Android installs them (see "Network" above), so a VPN,
+  a network switch or a new release's routing changes reach the Agent without the runtime knowing about networks.
 - **Memory limit:** cgroup v1 `memory.limit_in_bytes` + `memsw` where `/dev/memcg` is mounted (14, 15); cgroup v2
-  `memory.max` + `memory.swap.max = 0` on the environment's own cgroup otherwise (16).
+  `memory.max` + `memory.swap.max = 0` on the environment's own cgroup otherwise (16, 17).
 - **Image build:** `make-system-image.py` adds the runtime's SELinux files to the `product` partition, or merges them
-  into the files a release already ships (16).
+  into the files a release already ships (16, 17).
 
 **Should fit, not tested.**
-- **Android 14–16 ROMs for real arm64 phones** (a maker's AOSP build, a custom ROM), with a GKI 6.1 or 6.6 kernel or
+- **Android 14–17 ROMs for real arm64 phones** (a maker's AOSP build, a custom ROM), with a GKI 6.1, 6.6 or 6.12 kernel or
   any kernel with the required features below. Use the source-tree build (`Android.bp`, `aosp/sar.mk`, itself
   untested), flash the `sar_base` partition, and reserve the UID block in the device's `config.fs` if its vendor
   AIDs use 5000–5999 (or move it with `persist.sar.uid_base`). Nothing has run on phone hardware yet: power
   management, thermal limits and 24-hour continuity are unmeasured there.
 - **x86_64:** `sard` and `sar-exec` rebuild for it directly (Go, NDK); the base partition must be rebuilt from
   x86_64 Debian, Node.js and Chromium. Not done.
-- **Later Android versions:** each release so far changed one platform detail SAR depends on (14 → 15 the firewall
-  chain, 15 → 16 the memory cgroup). Expect to re-run the suite and possibly adapt.
+- **Later Android versions:** releases change platform details SAR depends on (14 → 15 the firewall chain, 15 → 16
+  the memory cgroup, 16 → 17 none for the runtime). Expect to re-run the suite and possibly adapt.
 
 **Not suitable as it is.**
 - **Retail phones with a locked bootloader:** Verified Boot rejects a modified system partition.
@@ -144,11 +157,10 @@ All three: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-
   freezer and `cgroup.kill` (kernel 5.14+).
 
 **Recommended kernel options.** PID and user namespaces (`aosp/kernel/sar.config`) strengthen isolation and enable
-Chromium's namespace sandbox. None of the three GKI emulator kernels has them; `sard` uses them when present.
+Chromium's namespace sandbox. None of the four GKI emulator kernels has them; `sard` uses them when present.
 
 **Resources.** About 2.7 GB for the base partition; per environment, by default an 8 GB volume (allocated as used),
 a 3 GB memory ceiling and 1024 processes; 8 environments per user (`persist.sar.*`).
-
 
 ## Build and run
 
@@ -168,18 +180,19 @@ tools/build-apk.sh --manifest app/AndroidManifest.xml --res app/res --src app/sr
 ```
 
 ```bash
-python3 image/make-system-image.py --out ~/Library/Android/sdk/system-images/android-34/sar-v8/arm64-v8a
+python3 image/make-system-image.py --out ~/Library/Android/sdk/system-images/android-34/sar-v11/arm64-v8a
 ```
 
 Create a device on it and boot it (add `--wipe-data` for a factory reset; the runtime stays, it is part of the system):
 
 ```bash
-image/create-avd.sh SAR sar-v8
+image/create-avd.sh SAR sar-v11
 ```
 
-For Android 15 or 16, pass that stock image with `--stock` (for example
-`~/Library/Android/sdk/system-images/android-36/default/arm64-v8a`), write the output under `android-35` or
-`android-36`, and set `SAR_API=35` or `SAR_API=36` for `create-avd.sh` and `clean-run.sh`.
+For Android 15, 16 or 17, pass that stock image with `--stock` (for example
+`~/Library/Android/sdk/system-images/android-37.0/default/arm64-v8a`), write the output under the same API
+directory (`android-35`, `android-36`, `android-37.0`), and set `SAR_API` to it (`35`, `36`, `37.0`) for
+`create-avd.sh` and `clean-run.sh`. Use an emulator console port from 5554 to 5584 (the range adb watches).
 
 ```bash
 image/run-emulator.sh --avd SAR --window
@@ -193,7 +206,7 @@ base/build-base.sh emulator-5580 debian-trixie-arm64-rootfs.tar.xz node-v22-linu
 
 Developer loop without rebuilding the image: boot with `run-emulator.sh --writable`, then
 `image/build-image.sh <serial>` once and `image/update-runtime.sh <serial> [--app]` after changes.
-Full acceptance from a new device: `test/clean-run.sh NAME PORT sar-v8`.
+Full acceptance from a new device: `test/clean-run.sh NAME PORT sar-v11`.
 
 The emulator's QEMU accepts no extra `-drive` disks, so `run-emulator.sh` attaches the base partition as the
 emulator's legacy cache disk (Android 14 does not mount `/cache` on this image). On a device it is the `sar_base`
@@ -245,7 +258,12 @@ demo (12 steps on a factory-fresh device, rendered with `make_video.py`).
 
 - **Custom image from the stock build, not compiled from source.** `make-system-image.py` writes the runtime into the stock AOSP image's partitions; nothing in AOSP was recompiled (AOSP needs a Linux x86_64 build host). The Soong and product files in `Android.bp` and `aosp/` describe the source-tree build and are untested. The base partition rides on the emulator's cache disk.
 - **SELinux.** The device stays enforcing; the new `sard` domain is permissive, and processes inside environments run in it. A shipping build needs an enforcing rule set and a separate environment domain.
-- **Kernel.** The stock GKI kernels of all three tested images (6.1.23, 6.6.30, 6.6.66) have no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both for devices.
+- **Kernel.** The stock GKI kernels of all four tested images (6.1.23, 6.6.30, 6.6.66, 6.12.81) have no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both for devices.
+- **Network parity is routing and DNS only.** An Agent's traffic is forwarded, not sent by the app, so it is not
+  counted in the app's data usage, and Data Saver, metered-network and per-app background network restrictions do
+  not apply to it. Android's Private DNS setting is not applied inside environments. Environments are IPv4 only
+  (IPv6-only mobile networks with 464XLAT are untested). The local network is reachable; on Android 17, which adds a
+  local-network permission (`ACCESS_LOCAL_NETWORK`, enforced per app UID), that holds even if the app lacks it.
 - **Environments use system UIDs.** Their UIDs come from the OEM-reserved system AID block, so netd does not apply
   Doze, standby or background network restrictions to them; the runtime's own power policy (thermal and emergency
   battery pauses, a wake lock only while hosted work runs) is what limits them. They hold no binder or framework

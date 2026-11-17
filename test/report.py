@@ -22,6 +22,7 @@ TRACE = OrderedDict([
     ("A-IMPERSONATE", ("Self-reported identity cannot impersonate", "FR-ISO-03, FR-ISO-05")),
     ("A-RES", ("Resource ceiling is visible and contained", "FR-DEV-03, section 12")),
     ("A-NET", ("Network loss does not silently kill local work", "FR-RUN-01, FR-ENV-06, FR-DEV-03")),
+    ("A-VPN", ("Agent network follows its app: VPN (split and full tunnel), VPN DNS, default network", "FR-ENV-06, FR-ISO-05")),
     ("A-REV", ("Revoke stops work and keeps files", "FR-REV-01, FR-GUI-19")),
     ("A-DEL", ("Confirmed delete is isolated", "FR-REV-02")),
     ("A-REBOOT", ("Restart preserves data and recovers correctly", "FR-REC-01..05, FR-GUI-18")),
@@ -65,7 +66,7 @@ def main():
     total = sum(len(v[1]) for v in best.values())
     failed = sum(1 for v in best.values() for r in v[1] if not r[1])
     lines.append("# System Agent Runtime: acceptance results\n")
-    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v8` (Android 14; full run from a factory reset). The same build also passed the full suite on Android 15 and 16, see “Results by Android version”. The table below is the Android 14 run, "
+    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v11` (Android 14, runtime 1.2.0; full run from a factory reset). The same build also passed the full suite on Android 15, 16 and 17, see “Results by Android version”. The table below is the Android 14 run, "
                  "built from the AOSP Android 14 arm64 `default` image `%s`. Generated %s by `test/report.py` "
                  "from the JSON result files in `test/out/` (not committed).\n" % (device, time.strftime("%Y-%m-%d")))
     lines.append("**%d checks, %d failed.** Each row lists the checks that ran for a scenario. Every check is a real "

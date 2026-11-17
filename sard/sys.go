@@ -206,6 +206,15 @@ func (d *D) handleSys(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 			base["release"], base["browser"] = d.base.Release, d.base.Browser
 		}
 		return map[string]any{"agents": out, "base": base, "version": Version, "revokeBoundMs": revokeBound.Milliseconds()}, nil
+	case "sys.netchanged":
+		// the system app saw a network appear, go or change (Wi-Fi, cellular, a VPN): follow it now, and once more
+		// shortly after, in case netd is still installing that network's rules
+		go func() {
+			routeEnvs(d.netUpAgents())
+			time.Sleep(3 * time.Second)
+			routeEnvs(d.netUpAgents())
+		}()
+		return map[string]any{}, nil
 	case "sys.pkg":
 		d.packageEvent(req.str("event"), req.str("pkg"), int(req.num("uid", -1)))
 		return map[string]any{}, nil
@@ -532,12 +541,31 @@ func cleanupLeftovers() {
 	}
 }
 
+// netUpAgents lists the Agents whose environment is up with a network.
+func (d *D) netUpAgents() []*Agent {
+	d.mu.Lock()
+	var envs []*Env
+	for _, e := range d.envs {
+		envs = append(envs, e)
+	}
+	d.mu.Unlock()
+	var out []*Agent
+	for _, e := range envs {
+		e.mu.Lock()
+		if e.up && e.a.Net {
+			out = append(out, e.a)
+		}
+		e.mu.Unlock()
+	}
+	return out
+}
+
 // ---- housekeeping: power policy, network changes, storage ceilings, wake lock ----
 
 func (d *D) housekeeping() {
 	t := time.NewTicker(15 * time.Second)
 	for range t.C {
-		refreshWan()
+		routeEnvs(d.netUpAgents()) // fallback; the system app reports network changes as they happen
 		d.powerPolicy()
 		d.mu.Lock()
 		var as []*Agent

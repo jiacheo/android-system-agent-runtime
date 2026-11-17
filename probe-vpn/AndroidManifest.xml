@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Acceptance-test VPN (A-VPN). A real Android VPN (VpnService) with configurable routes and allowed apps and its own
+     DNS server. It answers DNS for intranet.corp only and logs every packet that enters the tunnel (tag SARVPN), which
+     shows whether an Agent's traffic follows its app into the VPN. It forwards nothing. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.sar.probe.vpn"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <application android:label="SAR Test VPN" android:allowBackup="false">
+        <activity
+            android:name="org.sar.probevpn.Start"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service
+            android:name="org.sar.probevpn.TestVpn"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

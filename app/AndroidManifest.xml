@@ -19,6 +19,8 @@
         android:protectionLevel="normal" />
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- networks' DNS servers for environments that route like their apps (sard asks; it cannot read them itself) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
 
     <application

@@ -8,8 +8,9 @@ import (
 	"io"
 	"net"
 	"os"
-	"regexp"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,72 +57,180 @@ func setupGlobalNet() error {
 	if ipt("-t", "nat", "-C", "POSTROUTING", "-j", "sar_nat") != nil {
 		ipt("-t", "nat", "-I", "POSTROUTING", "1", "-j", "sar_nat")
 	}
-	// Android routes by policy rules; send replies to environments through main (connected routes) and their
-	// outbound traffic through the default network's table.
+	// Android routes by policy rules; send replies to environments through main (connected routes). Outbound
+	// traffic follows each environment's app (routeEnvs). Rules of earlier runtimes are removed first.
 	run(5*time.Second, "/system/bin/ip", "rule", "del", "pref", "17998")
 	run(5*time.Second, "/system/bin/ip", "rule", "add", "pref", "17998", "to", sarNet, "lookup", "main")
-	refreshWan()
+	out, _ := run(5*time.Second, "/system/bin/ip", "rule", "show")
+	for _, l := range strings.Split(out, "\n") {
+		pref, rest, ok := strings.Cut(strings.TrimSpace(l), ":")
+		if p, err := strconv.Atoi(pref); ok && err == nil && p >= mirrorPrefBase && p <= 17999 && p != 17998 {
+			run(5*time.Second, append([]string{"/system/bin/ip", "rule", "del", "pref", pref}, strings.Fields(rest)...)...)
+		}
+	}
 	return nil
 }
 
-var wanMu sync.Mutex
-var wanTable string
+// ---- egress: an environment's traffic goes where its app's own traffic goes ----
+//
+// Android routes app traffic with policy rules keyed on the sending socket's UID (a VPN that covers the app, a
+// per-app default network) and then on the device's default network. Forwarded packets from an environment carry no
+// app UID, so those rules never match them. For each environment sard copies, in Android's own order, the rules that
+// apply to unmarked traffic from the owning app's UID, keyed on the environment's subnet instead. Whatever network
+// or VPN (full or split tunnel) the app uses, its Agent uses, and DNS comes from those same networks. The copy is
+// refreshed when the system app reports a network change (sys.netchanged) and every 15 s as a fallback.
+// persist.sar.net_mode=default follows only the device's default network (no per-app rules).
 
-var defRe = regexp.MustCompile(`^default via \S+ dev (\S+) table (\S+)`)
+const mirrorPrefBase = 17900 // copies take 17900..17997, just before Android's own fallback rules
 
-// refreshWan points environment traffic at the current default network's routing table.
-func refreshWan() {
-	out, _ := run(5*time.Second, "/system/bin/ip", "route", "show", "table", "all")
-	best, bestRank := "", 99
-	for _, l := range strings.Split(out, "\n") {
-		m := defRe.FindStringSubmatch(strings.TrimSpace(l))
-		if m == nil {
-			continue
-		}
-		dev, table := m[1], m[2]
-		rank := 5
-		switch {
-		case strings.HasPrefix(dev, "wlan"):
-			rank = 1
-		case strings.HasPrefix(dev, "eth"):
-			rank = 2
-		case strings.HasPrefix(dev, "rmnet"), strings.HasPrefix(dev, "ccmni"):
-			rank = 3
-		case strings.HasPrefix(dev, "sarh"), dev == "lo", strings.HasPrefix(dev, "dummy"):
-			continue
-		}
-		if rank < bestRank {
-			best, bestRank = table, rank
-		}
+var routeMu sync.Mutex
+var envDNS = map[int]string{} // environment index -> resolv.conf written
+
+// appUID is the owning app's Linux UID in its Android user (the owner of its device-encrypted data directory).
+func appUID(a *Agent) int {
+	st, err := os.Stat(fmt.Sprintf("/data/user_de/%d/%s", a.User, a.Pkg))
+	if err != nil {
+		return -1
 	}
-	wanMu.Lock()
-	defer wanMu.Unlock()
-	if best == wanTable {
-		return
-	}
-	run(5*time.Second, "/system/bin/ip", "rule", "del", "pref", "17999")
-	if best != "" {
-		run(5*time.Second, "/system/bin/ip", "rule", "add", "pref", "17999", "from", sarNet, "lookup", best)
-		logf("environment traffic now uses routing table %s", best)
-	}
-	wanTable = best
+	return int(st.Sys().(*syscall.Stat_t).Uid)
 }
 
-func resolvConf() string {
-	out, _ := run(10*time.Second, "/system/bin/dumpsys", "connectivity")
-	var servers []string
-	seen := map[string]bool{}
-	re := regexp.MustCompile(`DnsAddresses: \[([^\]]*)\]`)
-	for _, m := range re.FindAllStringSubmatch(out, -1) {
-		for _, s := range strings.Split(m[1], ",") {
-			s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "/"))
-			if ip := net.ParseIP(s); ip != nil && ip.To4() != nil && !seen[s] {
-				seen[s] = true
-				servers = append(servers, s)
+// appRouteActions lists, in priority order, the actions of the rules Android applies to an unmarked packet that a
+// process of uid sends: "lookup <table>", "unreachable", "prohibit" or "blackhole". Rules for explicitly marked
+// sockets, pinned output interfaces or other selectors are not the app's ordinary traffic and are skipped.
+func appRouteActions(rules string, uid int, perApp bool) []string {
+	type hit struct {
+		pref   int
+		action string
+	}
+	var hits []hit
+	for _, l := range strings.Split(rules, "\n") {
+		prefS, rest, ok := strings.Cut(strings.TrimSpace(l), ":")
+		pref, err := strconv.Atoi(prefS)
+		if !ok || err != nil {
+			continue
+		}
+		f := strings.Fields(rest)
+		kv, action, odd := map[string]string{}, "", false
+		for i := 0; i < len(f); i++ {
+			switch f[i] {
+			case "from", "to", "iif", "oif", "fwmark", "uidrange":
+				if i+1 < len(f) {
+					kv[f[i]] = f[i+1]
+					i++
+				}
+			case "lookup":
+				if i+1 < len(f) {
+					action = "lookup " + f[i+1]
+					i++
+				}
+			case "unreachable", "prohibit", "blackhole":
+				action = f[i]
+			default:
+				odd = true // not, ipproto, ports, suppress_*: not a plain per-UID routing rule
+			}
+		}
+		if odd || action == "" || kv["from"] != "all" || kv["to"] != "" || kv["iif"] != "lo" || kv["oif"] != "" {
+			continue
+		}
+		if m := kv["fwmark"]; m != "" {
+			v, _, _ := strings.Cut(m, "/")
+			if n, err := strconv.ParseUint(strings.TrimPrefix(v, "0x"), 16, 64); err != nil || n != 0 {
+				continue // only sockets that chose a network explicitly carry a non-zero mark
+			}
+		}
+		if r := kv["uidrange"]; r != "" {
+			lo, hi, _ := strings.Cut(r, "-")
+			l, e1 := strconv.Atoi(lo)
+			h, e2 := strconv.Atoi(hi)
+			if !perApp || e1 != nil || e2 != nil || uid < l || uid > h {
+				continue
+			}
+		}
+		hits = append(hits, hit{pref, action})
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].pref < hits[j].pref })
+	out := make([]string, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.action)
+	}
+	return out
+}
+
+// linkDNS maps interface names to their IPv4 DNS servers, as the framework sees them (asked through the system
+// app: sard cannot read ConnectivityService itself, system_server may not write into sard's pipes). Empty when the
+// system app is not attached.
+func linkDNS() map[string][]string {
+	m := map[string][]string{}
+	if d == nil || d.sys == nil {
+		return m
+	}
+	res, err := d.sys.call(map[string]any{"req": "dns"}, 5*time.Second)
+	if err != nil {
+		return m
+	}
+	links, _ := res["links"].(map[string]any)
+	for iface, v := range links {
+		list, _ := v.([]any)
+		for _, x := range list {
+			if s, ok := x.(string); ok {
+				if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+					m[iface] = append(m[iface], s)
+				}
 			}
 		}
 	}
-	servers = append(servers, "8.8.8.8", "223.5.5.5")
+	return m
+}
+
+// envRuleSet lists the copied rules currently installed for a subnet ("<pref> <action...>"), from `ip rule show`.
+// Read live each time: when a VPN restarts, Android gives its table a new number and a rule added by name keeps the
+// old one ("lookup 1022"); comparing with the live list replaces it.
+func envRuleSet(rules, subnet string) []string {
+	var out []string
+	for _, l := range strings.Split(rules, "\n") {
+		pref, rest, ok := strings.Cut(strings.TrimSpace(l), ":")
+		p, err := strconv.Atoi(pref)
+		if !ok || err != nil || p < mirrorPrefBase || p > 17997 {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) >= 3 && f[0] == "from" && f[1] == subnet {
+			out = append(out, pref+" "+strings.Join(f[2:], " "))
+		}
+	}
+	return out
+}
+
+// resolvFor builds resolv.conf from the DNS servers of the networks in the environment's route, in route order
+// (a VPN before the default network); any known server, then public resolvers, only when none of those has one.
+func resolvFor(actions []string, dns map[string][]string) string {
+	var servers []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			servers = append(servers, s)
+		}
+	}
+	for _, act := range actions {
+		if t, ok := strings.CutPrefix(act, "lookup "); ok {
+			for _, s := range dns[strings.TrimSuffix(t, "_local")] {
+				add(s)
+			}
+		}
+	}
+	if len(servers) == 0 {
+		for _, list := range dns {
+			for _, s := range list {
+				add(s)
+			}
+		}
+	}
+	if len(servers) == 0 {
+		add("8.8.8.8")
+		add("223.5.5.5")
+	}
 	var b strings.Builder
 	for i, s := range servers {
 		if i >= 3 {
@@ -131,6 +240,69 @@ func resolvConf() string {
 	}
 	b.WriteString("options timeout:3 attempts:3\n")
 	return b.String()
+}
+
+// resolvConf is the initial resolver before an environment's route is known.
+func resolvConf() string { return resolvFor(nil, linkDNS()) }
+
+func ipRule(verb, subnet, rule string) {
+	p := strings.Fields(rule)
+	run(5*time.Second, append([]string{"/system/bin/ip", "rule", verb, "pref", p[0], "from", subnet}, p[1:]...)...)
+}
+
+// routeEnvs brings every listed environment's route and resolver in line with its app.
+func routeEnvs(as []*Agent) {
+	if len(as) == 0 {
+		return
+	}
+	rules, _ := run(5*time.Second, "/system/bin/ip", "rule", "show")
+	dns := linkDNS()
+	perApp := sysprop("persist.sar.net_mode", "app") != "default"
+	routeMu.Lock()
+	defer routeMu.Unlock()
+	for _, a := range as {
+		uid := appUID(a)
+		if uid < 0 || a.Idx <= 0 {
+			continue
+		}
+		actions := appRouteActions(rules, uid, perApp)
+		if len(actions) > 97 {
+			actions = actions[:97]
+		}
+		subnet := fmt.Sprintf("10.88.%d.0/30", a.Idx)
+		var want []string
+		for i, act := range actions {
+			want = append(want, fmt.Sprintf("%d %s", mirrorPrefBase+i, act))
+		}
+		if have := envRuleSet(rules, subnet); strings.Join(want, "|") != strings.Join(have, "|") {
+			for _, r := range have {
+				ipRule("del", subnet, r)
+			}
+			for _, r := range want {
+				ipRule("add", subnet, r)
+			}
+			logf("env %s routes like uid %d: %s", a.ID, uid, strings.Join(actions, ", "))
+		}
+		if rc := resolvFor(actions, dns); rc != envDNS[a.Idx] {
+			// in place: the file is bind-mounted as the environment's /etc/resolv.conf
+			if os.WriteFile(filepath.Join(runDir(a), "resolv.conf"), []byte(rc), 0644) == nil {
+				envDNS[a.Idx] = rc
+				logf("env %s resolvers: %s", a.ID, strings.Join(strings.Fields(strings.ReplaceAll(rc, "nameserver", "")), " "))
+			}
+		}
+	}
+}
+
+// unrouteEnv removes an environment's copied rules.
+func unrouteEnv(a *Agent) {
+	routeMu.Lock()
+	defer routeMu.Unlock()
+	subnet := fmt.Sprintf("10.88.%d.0/30", a.Idx)
+	rules, _ := run(5*time.Second, "/system/bin/ip", "rule", "show")
+	for _, r := range envRuleSet(rules, subnet) {
+		ipRule("del", subnet, r)
+	}
+	delete(envDNS, a.Idx)
 }
 
 // nsIP runs Android's ip(8) inside the environment's network namespace: the child is forked from an OS thread
@@ -162,11 +334,16 @@ func envNetUp(a *Agent, pid int) error {
 	nsIP(pid, "link", "set", p, "name", "eth0")
 	nsIP(pid, "addr", "add", fmt.Sprintf("10.88.%d.2/30", a.Idx), "dev", "eth0")
 	nsIP(pid, "link", "set", "eth0", "up")
-	return nsIP(pid, "route", "add", "default", "via", fmt.Sprintf("10.88.%d.1", a.Idx))
+	if err := nsIP(pid, "route", "add", "default", "via", fmt.Sprintf("10.88.%d.1", a.Idx)); err != nil {
+		return err
+	}
+	routeEnvs([]*Agent{a})
+	return nil
 }
 
 func envNetDown(a *Agent) {
 	if a.Idx > 0 {
+		unrouteEnv(a)
 		run(5*time.Second, "/system/bin/ip", "link", "del", fmt.Sprintf("sarh%d", a.Idx))
 	}
 }
