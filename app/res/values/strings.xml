@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Runtime</string>
+    <string name="settings_summary">Apps that run Agents in the background</string>
+    <string name="perm_label">use the System Agent Runtime</string>
+    <string name="perm_desc">Lets the app ask you to allow an Agent to run in a private background workspace.</string>
+    <string name="navigate_up">Navigate up</string>
+
+    <!-- Consent prompt (modelled on the platform permission dialog) -->
+    <string name="consent_title">Allow &lt;b>%1$s&lt;/b> to run an Agent?</string>
+    <string name="consent_subtitle">Agent “%1$s”</string>
+    <string name="consent_cmd">Runs commands and keeps files in its own private workspace</string>
+    <string name="consent_bg">Keeps working when you leave the app or turn off the screen</string>
+    <string name="consent_gui">Uses its own private browser and screen. It can’t see or control yours.</string>
+    <string name="consent_private">Can’t access your messages, contacts, photos, files, camera, microphone, passwords or clipboard</string>
+    <string name="consent_res">Uses storage, memory and battery</string>
+    <string name="consent_res_net">Uses storage, memory, battery and the internet</string>
+    <string name="consent_footer">You can pause, stop or delete it anytime in Settings › Apps › Agent Runtime.</string>
+    <string name="consent_restore">Restore the workspace this app left when it was uninstalled</string>
+    <string name="allow">Allow</string>
+    <string name="deny">Don’t allow</string>
+
+    <!-- Delete confirmation -->
+    <string name="delete_title">Delete this Agent’s workspace?</string>
+    <string name="delete_body">The files, browser data and downloads of “%1$s” (%2$s) will be permanently deleted. Other Agents aren’t affected.</string>
+    <string name="delete_confirm">Delete permanently</string>
+    <string name="cancel">Cancel</string>
+
+    <!-- Agent list -->
+    <string name="list_intro">Agents run in private workspaces on this phone. They can’t see your screen, files or messages, and nothing runs until you allow it.</string>
+    <string name="list_section">Agents</string>
+    <string name="list_empty_title">No Agents yet</string>
+    <string name="list_empty_body">When an app wants to run an Agent, you’ll be asked first.</string>
+    <string name="list_about">About</string>
+    <string name="about_browser">Included browser</string>
+    <string name="about_browser_missing">Runtime base image missing</string>
+    <string name="about_runtime">Runtime version</string>
+    <string name="about_linux">Linux environment</string>
+    <string name="unavailable_title">Agent Runtime isn’t available</string>
+    <string name="item_summary">%1$s · %2$s</string>
+
+    <!-- States -->
+    <string name="state_running">Working</string>
+    <string name="state_ready">Allowed · idle</string>
+    <string name="state_paused">Paused</string>
+    <string name="state_user_controlled">You’re in control</string>
+    <string name="state_limited">Limited by the system</string>
+    <string name="state_interrupted">Stopped · files kept</string>
+    <string name="state_unavailable">Available after you unlock</string>
+    <string name="state_revoked">Not allowed · files kept</string>
+    <string name="state_denied">Not allowed</string>
+    <string name="state_pending">Waiting for your answer</string>
+    <string name="state_uninstalled">App uninstalled · files kept</string>
+    <string name="state_retained">Workspace from an uninstalled app</string>
+
+    <!-- Agent detail -->
+    <string name="agent_name">Agent “%1$s”</string>
+    <string name="action_view">View screen</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_revoke">Revoke</string>
+    <string name="action_allow">Allow</string>
+    <string name="action_delete">Delete workspace</string>
+    <string name="section_activity">Activity</string>
+    <string name="section_storage">Storage</string>
+    <string name="section_details">Details</string>
+    <string name="row_tasks">Running tasks</string>
+    <string name="row_screen">Agent screen</string>
+    <string name="row_network">Internet</string>
+    <string name="row_network_on">Allowed by the app’s permissions</string>
+    <string name="row_network_off">No internet access</string>
+    <string name="row_package">App</string>
+    <string name="row_workspace">Workspace</string>
+    <string name="storage_used">%1$s of %2$s used</string>
+    <string name="storage_none">Not created yet</string>
+    <string name="screen_running">Running</string>
+    <string name="screen_starting">Starting</string>
+    <string name="screen_crashed">Stopped unexpectedly</string>
+    <string name="screen_stopped">Off</string>
+    <string name="screen_user">On · you’re in control</string>
+    <string name="notice_stopped">Stopped: %1$s</string>
+    <string name="notice_paused">Paused: %1$s</string>
+    <string name="notice_limited">Limited: %1$s</string>
+    <string name="stopped_in">Stopped in %1$d ms</string>
+
+    <!-- Viewer -->
+    <string name="viewer_title">Agent screen</string>
+    <string name="viewer_watching">Viewing only. The Agent is in control.</string>
+    <string name="viewer_control">You’re in control. The Agent can’t click or type until you hand back.</string>
+    <string name="viewer_unavailable">Screen not available: %1$s</string>
+    <string name="viewer_hint">Tap the screen to click</string>
+    <string name="take_control">Take control</string>
+    <string name="hand_back">Hand back</string>
+    <string name="type_hint">Type into the page</string>
+    <string name="send">Send</string>
+    <string name="enter_key">Enter key</string>
+
+    <!-- Notification -->
+    <string name="notif_channel">Agents working</string>
+    <string name="notif_channel_desc">Shows while Agents are working in the background</string>
+    <string name="notif_title_one">%1$s is working in the background</string>
+    <plurals name="notif_title_many">
+        <item quantity="one">%d Agent is working in the background</item>
+        <item quantity="other">%d Agents are working in the background</item>
+    </plurals>
+    <string name="notif_text">Closing this doesn’t stop them. Tap to see what’s running.</string>
+    <string name="notif_manage">Manage</string>
+</resources>

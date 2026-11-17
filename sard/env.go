@@ -1,0 +1,1032 @@
+//go:build linux
+
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Env is the live (non-persistent) side of an Agent's environment.
+type Env struct {
+	a        *Agent
+	opMu     sync.Mutex // serializes bring-up / teardown
+	mu       sync.Mutex
+	anchor   *proc
+	up       bool
+	sockLn   net.Listener
+	tasks    map[string]*Task
+	sessions map[string]*Session
+	gui      *Gui
+	exposes  map[int]*exposeRec
+}
+
+type Task struct {
+	rec      *TaskRec
+	p        *proc
+	log      *RingLog
+	logPath  string
+	stopping string
+}
+
+type Session struct {
+	ID      string
+	Name    string
+	p       *proc
+	master  *os.File
+	out     *OutBuf
+	Started int64
+	closed  bool
+}
+
+func randID(prefix string) string {
+	b := make([]byte, 6)
+	rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+// ---- paths ----
+
+func runDir(a *Agent) string { return filepath.Join(dataDir, "run", a.ID) }
+func mntDir(a *Agent) string { return filepath.Join(dataDir, "mnt", a.ID) }
+func volImage(a *Agent) string {
+	return filepath.Join(fmt.Sprintf("/data/misc_ce/%d/sar", a.User), a.ID+".img")
+}
+func cgroupDir(a *Agent) string { return "/sys/fs/cgroup/sar/" + a.ID }
+func memcgDir(a *Agent) string  { return "/dev/memcg/sar/" + a.ID }
+
+var ceCache sync.Map // user -> ceEntry
+
+type ceEntry struct {
+	ok bool
+	at time.Time
+}
+
+// ceAvailable: the user's credential-encrypted storage is unlocked (FR-REC-02: never bypassed).
+func ceAvailable(user int) bool {
+	if os.Getenv("SARD_ASSUME_CE") == "1" {
+		return true
+	}
+	if v, ok := ceCache.Load(user); ok && time.Since(v.(ceEntry).at) < 3*time.Second {
+		return v.(ceEntry).ok
+	}
+	ok := false
+	if _, err := os.Stat(fmt.Sprintf("/data/misc_ce/%d", user)); err == nil {
+		out, _ := run(3*time.Second, "/system/bin/getprop", fmt.Sprintf("sys.user.%d.ce_available", user))
+		ok = strings.TrimSpace(out) == "true"
+	}
+	ceCache.Store(user, ceEntry{ok, time.Now()})
+	return ok
+}
+
+func maxEnvs() int {
+	n, err := strconv.Atoi(sysprop("persist.sar.max_envs", strconv.Itoa(maxEnvsPerUsr)))
+	if err != nil || n < 1 {
+		return maxEnvsPerUsr
+	}
+	return n
+}
+
+func sysprop(name, def string) string {
+	out, _ := run(3*time.Second, "/system/bin/getprop", name)
+	if v := strings.TrimSpace(out); v != "" {
+		return v
+	}
+	return def
+}
+
+// ---- bring-up ----
+
+// ensureUp makes the environment usable: volume mounted, namespaces anchored, network configured, contract
+// socket listening. It is idempotent; created reports whether a new environment was allocated.
+func (e *Env) ensureUp() (created bool, err error) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	a := e.a
+	e.mu.Lock()
+	if e.up && e.anchor != nil && !e.anchor.exited() {
+		e.mu.Unlock()
+		return false, nil
+	}
+	e.mu.Unlock()
+	d.mu.Lock()
+	if a.Idx == 0 {
+		used := d.reg.usedIdx()
+		count := 0
+		for _, x := range d.reg.Agents {
+			if x.User == a.User && x.Idx > 0 && !x.Retained {
+				count++
+			}
+		}
+		if limit := maxEnvs(); count >= limit {
+			a.Limited = &Event{At: now(), Kind: "resource-limited", Reason: "environment limit reached"}
+			d.mu.Unlock()
+			return false, oe("resource-limited", "at most %d environments per user", limit)
+		}
+		for i := 1; i < 250; i++ {
+			if !used[i] {
+				a.Idx = i
+				break
+			}
+		}
+		if a.Idx == 0 {
+			d.mu.Unlock()
+			return false, oe("resource-limited", "no free environment slot")
+		}
+		d.save()
+	}
+	d.mu.Unlock()
+
+	if !a.EnvCreated {
+		if err := createVolume(a); err != nil {
+			return false, oe("failed", "create volume: %v", err)
+		}
+		created = true
+	}
+	if err := mountVolume(a); err != nil {
+		return false, oe("unavailable", "mount volume: %v", err)
+	}
+	if created {
+		d.mu.Lock()
+		a.EnvCreated = true
+		a.event("environment-created", "")
+		d.save()
+		d.mu.Unlock()
+	}
+	if err := writeRunFiles(a); err != nil {
+		return false, err
+	}
+	os.MkdirAll(cgroupDir(a), 0755)
+	os.MkdirAll(memcgDir(a), 0755)
+	memMB, _ := strconv.Atoi(sysprop("persist.sar.env_memory_mb", "3072"))
+	// A hard ceiling: without this, Android's zram absorbs the excess and the environment just slows down
+	// instead of reaching a visible resource-limited state.
+	limit := []byte(strconv.Itoa(memMB << 20))
+	os.WriteFile(memcgDir(a)+"/memory.swappiness", []byte("0"), 0644)
+	os.WriteFile(memcgDir(a)+"/memory.limit_in_bytes", limit, 0644)
+	os.WriteFile(memcgDir(a)+"/memory.memsw.limit_in_bytes", limit, 0644) // where the kernel accounts swap
+
+	root := filepath.Join(runDir(a), "agent-root")
+	os.MkdirAll(root, 0755)
+	p, pid, err := startAnchor("agent", a, root, 0)
+	if err != nil {
+		return false, err
+	}
+	if err := envNetUp(a, pid); err != nil {
+		syscall.Kill(p.pid, syscall.SIGKILL)
+		return false, oe("failed", "network: %v", err)
+	}
+	ln, err := listenEnvSocket(a)
+	if err != nil {
+		syscall.Kill(p.pid, syscall.SIGKILL)
+		return false, err
+	}
+	e.mu.Lock()
+	e.anchor, e.up, e.sockLn = p, true, ln
+	e.mu.Unlock()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go d.serve(c.(*net.UnixConn), a)
+		}
+	}()
+	go func() {
+		p.wait(0)
+		e.mu.Lock()
+		if e.anchor == p {
+			e.up = false
+		}
+		e.mu.Unlock()
+		ln.Close()
+	}()
+	logf("env %s up (uid %d, ip 10.88.%d.2)", a.ID, a.agentUID(), a.Idx)
+	return created, nil
+}
+
+func startAnchor(kind string, a *Agent, root string, netPid int) (*proc, int, error) {
+	args := []string{execHelper, "anchor", "--kind", kind, "--root", root, "--base", d.base.Mount,
+		"--home", filepath.Join(mntDir(a), "home"), "--run", runDir(a), "--hostname", "sar-" + a.Name}
+	if kind == "gui" {
+		args = append(args, "--gui-state", filepath.Join(mntDir(a), "gui"), "--netns-pid", strconv.Itoa(netPid))
+	}
+	r, w, _ := os.Pipe()
+	errR, errW, _ := os.Pipe()
+	p, err := spawn(args, hostEnv, nil, w, errW)
+	w.Close()
+	errW.Close()
+	if err != nil {
+		r.Close()
+		errR.Close()
+		return nil, 0, err
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		s := bufio.NewScanner(r)
+		if s.Scan() {
+			lineCh <- s.Text()
+		} else {
+			lineCh <- ""
+		}
+		io.Copy(io.Discard, r)
+		r.Close()
+	}()
+	var errBuf strings.Builder
+	go func() { io.Copy(&errBuf, io.LimitReader(errR, 8192)); errR.Close() }()
+	select {
+	case line := <-lineCh:
+		var pid int
+		if _, err := fmt.Sscanf(line, "READY %d", &pid); err != nil {
+			syscall.Kill(p.pid, syscall.SIGKILL)
+			p.wait(time.Second)
+			return nil, 0, oe("failed", "%s view: %s", kind, strings.TrimSpace(errBuf.String()))
+		}
+		return p, pid, nil
+	case <-time.After(15 * time.Second):
+		syscall.Kill(p.pid, syscall.SIGKILL)
+		return nil, 0, oe("failed", "%s view did not start", kind)
+	}
+}
+
+func writeRunFiles(a *Agent) error {
+	rd := runDir(a)
+	os.MkdirAll(filepath.Join(rd, "sock"), 0755)
+	os.Chmod(rd, 0755)
+	os.Chown(filepath.Join(rd, "sock"), a.agentUID(), a.agentUID())
+	os.Chmod(filepath.Join(rd, "sock"), 0700)
+	if _, err := os.Lstat(filepath.Join(rd, "bin")); err != nil {
+		os.Symlink(filepath.Join(dataDir, "envbin"), filepath.Join(rd, "bin"))
+	}
+	u, g := a.agentUID(), a.guiUID()
+	passwd := fmt.Sprintf("root:x:0:0:root:/root:/usr/sbin/nologin\nagent:x:%d:%d:Agent:/home/agent:/bin/bash\nsargui:x:%d:%d:Graphical session:/run/sar-gui:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n", u, u, g, g)
+	group := fmt.Sprintf("root:x:0:\nagent:x:%d:sargui\nsargui:x:%d:\ninet:x:3003:agent,sargui\nnogroup:x:65534:\n", u, g)
+	hosts := "127.0.0.1 localhost\n::1 localhost ip6-localhost\n127.0.1.1 sar-" + a.Name + "\n"
+	profile := `# System Agent Runtime environment (generated by sard)
+PATH="/sar/bin:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+if [ "${PS1-}" ] && [ "${BASH-}" ] && [ "$BASH" != "/bin/sh" ] && [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
+if [ -d /etc/profile.d ]; then for i in /etc/profile.d/*.sh; do [ -r "$i" ] && . "$i"; done; unset i; fi
+`
+	for name, body := range map[string]string{"passwd": passwd, "group": group, "hosts": hosts, "resolv.conf": resolvConf(), "profile": profile} {
+		if err := os.WriteFile(filepath.Join(rd, name), []byte(body), 0644); err != nil {
+			return err
+		}
+		os.Chmod(filepath.Join(rd, name), 0644)
+	}
+	return nil
+}
+
+func installEnvBin() {
+	dir := filepath.Join(dataDir, "envbin")
+	os.MkdirAll(dir, 0755)
+	os.Chmod(dir, 0755)
+	b, err := os.ReadFile(selfBin)
+	if err != nil {
+		logf("envbin: %v", err)
+		return
+	}
+	os.WriteFile(filepath.Join(dir, "sar.tmp"), b, 0755)
+	os.Chmod(filepath.Join(dir, "sar.tmp"), 0755)
+	os.Rename(filepath.Join(dir, "sar.tmp"), filepath.Join(dir, "sar"))
+}
+
+func listenEnvSocket(a *Agent) (net.Listener, error) {
+	p := filepath.Join(runDir(a), "sock", "sar.sock")
+	os.Remove(p)
+	ln, err := net.Listen("unix", p)
+	if err != nil {
+		return nil, err
+	}
+	os.Chown(p, a.agentUID(), a.agentUID())
+	os.Chmod(p, 0600)
+	return ln, nil
+}
+
+// ---- volume: a per-Agent ext4 image in the user's credential-encrypted storage ----
+
+func createVolume(a *Agent) error {
+	img := volImage(a)
+	if err := os.MkdirAll(filepath.Dir(img), 0700); err != nil {
+		return err
+	}
+	label(filepath.Dir(img))
+	if _, err := os.Stat(img); err == nil {
+		return nil // already there (re-created record)
+	}
+	sizeMB, _ := strconv.Atoi(sysprop("persist.sar.env_size_mb", "8192"))
+	f, err := os.OpenFile(img, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	f.Truncate(int64(sizeMB) << 20)
+	f.Close()
+	label(img)
+	if _, err := run(120*time.Second, "/system/bin/mke2fs", "-t", "ext4", "-m", "0", "-q", "-L", "sar-"+a.ID[:8], img); err != nil {
+		os.Remove(img)
+		return err
+	}
+	return nil
+}
+
+func isMounted(dir string) bool {
+	b, _ := os.ReadFile("/proc/self/mounts")
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(l)
+		if len(f) > 1 && f[1] == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func mountVolume(a *Agent) error {
+	m := mntDir(a)
+	label(volImage(a))
+	if !isMounted(m) {
+		os.MkdirAll(m, 0711)
+		if err := loopMount(volImage(a), m, syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOATIME, false); err != nil {
+			return err
+		}
+	}
+	u, g := a.agentUID(), a.guiUID()
+	// root 0711 so the two environment users can reach their own subtrees only
+	os.Chmod(m, 0711)
+	mk := func(p string, uid, gid int, mode os.FileMode) {
+		os.MkdirAll(p, mode)
+		os.Chown(p, uid, gid)
+		os.Chmod(p, mode)
+	}
+	mk(filepath.Join(m, "home"), u, u, 0750)               // Agent files; GUI user is in the agent group
+	mk(filepath.Join(m, "home", "Downloads"), u, u, 02770) // browser downloads land here
+	mk(filepath.Join(m, "gui"), g, g, 0700)                // browser profile, X authority: GUI user only
+	mk(filepath.Join(m, "logs"), 0, 0, 0700)               // hosted-task logs (read through the contract)
+	os.RemoveAll(filepath.Join(m, "lost+found"))
+	return nil
+}
+
+func unmountVolume(a *Agent) {
+	m := mntDir(a)
+	if !isMounted(m) {
+		return
+	}
+	if err := syscall.Unmount(m, 0); err != nil {
+		syscall.Unmount(m, syscall.MNT_DETACH)
+	}
+	// release the loop device bound to the image
+	out, _ := run(5*time.Second, "/system/bin/losetup", "-a")
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, volImage(a)) {
+			dev := strings.TrimSuffix(strings.Fields(l)[0], ":")
+			run(5*time.Second, "/system/bin/losetup", "-d", dev)
+		}
+	}
+}
+
+func moveVolume(from, to *Agent) {
+	os.Rename(volImage(from), volImage(to))
+}
+
+func volumeUsage(a *Agent) map[string]any {
+	var st syscall.Statfs_t
+	m := map[string]any{}
+	if isMounted(mntDir(a)) && syscall.Statfs(mntDir(a), &st) == nil {
+		total := int64(st.Blocks) * st.Bsize
+		free := int64(st.Bavail) * st.Bsize
+		m["totalBytes"], m["usedBytes"], m["freeBytes"] = total, total-free, free
+	} else if fi, err := os.Stat(volImage(a)); err == nil {
+		m["allocatedBytes"] = fi.Sys().(*syscall.Stat_t).Blocks * 512
+	}
+	return m
+}
+
+// ---- running things inside the environment ----
+
+type runOpts struct {
+	kind     string // agent | gui
+	argv     []string
+	env      map[string]string
+	cwd      string
+	stdin    *os.File
+	stdout   *os.File
+	stderr   *os.File
+	ctty     bool
+	nproc    int
+	extraEnv []string
+}
+
+func (e *Env) agentEnv(extra map[string]string) []string {
+	a := e.a
+	base := map[string]string{
+		"HOME": "/home/agent", "USER": "agent", "LOGNAME": "agent", "SHELL": "/bin/bash",
+		"PATH": "/sar/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LANG": "C.UTF-8", "TERM": "xterm-256color", "TMPDIR": "/tmp",
+		"SAR_ENV": "1", "SAR_AGENT": a.Name, "SAR_AGENT_ID": a.ID, "SAR_SOCK": "/run/sar/sar.sock",
+	}
+	for k, v := range extra {
+		base[k] = v
+	}
+	var out []string
+	for k, v := range base {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (e *Env) anchorPid(kind string) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if kind == "gui" {
+		if e.gui == nil || e.gui.anchor == nil || e.gui.anchor.exited() {
+			return 0, oe("display-session-crashed", "the graphical session is not running")
+		}
+		return e.gui.anchorPid, nil
+	}
+	if !e.up || e.anchor == nil || e.anchor.exited() {
+		return 0, oe("unavailable", "environment is not running")
+	}
+	return e.anchor.pid, nil
+}
+
+// start launches a process inside the environment as the environment's agent or GUI user.
+func (e *Env) start(o runOpts) (*proc, error) {
+	a := e.a
+	pid, err := e.anchorPid(o.kind)
+	if err != nil {
+		return nil, err
+	}
+	uid := a.agentUID()
+	groups := []string{}
+	if o.kind == "gui" {
+		uid = a.guiUID()
+		groups = append(groups, strconv.Itoa(a.agentUID()))
+	}
+	if a.Net {
+		groups = append(groups, "3003")
+	}
+	nproc := o.nproc
+	if nproc == 0 {
+		nproc = 1024
+	}
+	args := []string{execHelper, "enter", "--pid", strconv.Itoa(pid), "--uid", strconv.Itoa(uid), "--gid", strconv.Itoa(uid),
+		"--groups", strings.Join(groups, ","), "--cgroup", cgroupDir(a), "--memcg", memcgDir(a),
+		"--nproc", strconv.Itoa(nproc), "--oom", "200", "--setsid"}
+	if o.kind != "gui" {
+		args = append(args, "--restrict")
+	}
+	if o.ctty {
+		args = append(args, "--ctty")
+	}
+	if o.cwd != "" {
+		args = append(args, "--cwd", o.cwd)
+	}
+	args = append(args, "--")
+	args = append(args, o.argv...)
+	env := o.extraEnv
+	if env == nil {
+		env = e.agentEnv(o.env)
+	}
+	return spawn(args, env, o.stdin, o.stdout, o.stderr)
+}
+
+func argvFrom(req Req) ([]string, error) {
+	if argv := req.strs("argv"); len(argv) > 0 {
+		return argv, nil
+	}
+	if cmd := req.str("cmd"); cmd != "" {
+		return []string{"/bin/bash", "-lc", cmd}, nil
+	}
+	return nil, oe("bad-request", "argv or cmd required")
+}
+
+// exec runs a command to completion. stdin may be given inline (stdinB64) or, with stream:true, sent as raw
+// bytes after the OK line until the client half-closes; the result then follows as one JSON line.
+func (e *Env) exec(c *Conn, req Req) (map[string]any, error) {
+	if _, err := e.ensureUp(); err != nil {
+		return nil, err
+	}
+	argv, err := argvFrom(req)
+	if err != nil {
+		return nil, err
+	}
+	timeout := time.Duration(req.num("timeoutMs", 120000)) * time.Millisecond
+	if timeout > 6*time.Hour {
+		timeout = 6 * time.Hour
+	}
+	maxOut := int(req.num("maxOutput", 1<<20))
+	if maxOut > 8<<20 {
+		maxOut = 8 << 20
+	}
+	inR, inW, _ := os.Pipe()
+	outR, outW, _ := os.Pipe()
+	errR, errW, _ := os.Pipe()
+	p, err := e.start(runOpts{kind: "agent", argv: argv, env: req.strmap("env"), cwd: req.str("cwd"), stdin: inR, stdout: outW, stderr: errW})
+	inR.Close()
+	outW.Close()
+	errW.Close()
+	if err != nil {
+		inW.Close()
+		outR.Close()
+		errR.Close()
+		return nil, err
+	}
+	stdout, stderr := &capped{max: maxOut}, &capped{max: maxOut}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { io.Copy(stdout, outR); outR.Close(); wg.Done() }()
+	go func() { io.Copy(stderr, errR); errR.Close(); wg.Done() }()
+	stream := req.boolean("stream")
+	if stream {
+		c.send(map[string]any{"id": req["id"], "ok": true, "streaming": true})
+		go func() { io.Copy(inW, c.r); inW.Close() }()
+	} else {
+		go func() {
+			if s := req.str("stdinB64"); s != "" {
+				b, _ := base64.StdEncoding.DecodeString(s)
+				inW.Write(b)
+			} else if s := req.str("stdin"); s != "" {
+				inW.Write([]byte(s))
+			}
+			inW.Close()
+		}()
+	}
+	timedOut := false
+	if !p.wait(timeout) {
+		timedOut = true
+		syscall.Kill(-p.pid, syscall.SIGKILL)
+		syscall.Kill(p.pid, syscall.SIGKILL)
+		p.wait(0)
+	}
+	wg.Wait()
+	res := map[string]any{
+		"exit": p.status.ExitStatus(), "stdout": stdout.buf.String(), "stderr": stderr.buf.String(),
+		"truncated": stdout.dropped > 0 || stderr.dropped > 0, "droppedBytes": stdout.dropped + stderr.dropped,
+	}
+	if p.status.Signaled() {
+		res["signal"] = p.status.Signal().String()
+		res["exit"] = 128 + int(p.status.Signal())
+	}
+	if timedOut {
+		res["timedOut"] = true
+	}
+	if stream {
+		res["id"], res["ok"] = req["id"], true
+		c.send(res)
+		return nil, errRaw
+	}
+	return res, nil
+}
+
+// ---- hosted tasks ----
+
+func (e *Env) taskStart(req Req) (map[string]any, error) {
+	if _, err := e.ensureUp(); err != nil {
+		return nil, err
+	}
+	argv, err := argvFrom(req)
+	if err != nil {
+		return nil, err
+	}
+	key := req.str("key")
+	recovery := req.str("recovery")
+	if recovery == "" {
+		recovery = "none"
+	}
+	if recovery != "none" && recovery != "rearm" {
+		return nil, oe("bad-request", "recovery must be none or rearm")
+	}
+	if key != "" {
+		// FR-REC-06: the same key never starts a second in-flight execution
+		e.mu.Lock()
+		for _, t := range e.tasks {
+			if t.rec.Key == key && t.rec.State == "running" {
+				e.mu.Unlock()
+				return map[string]any{"taskId": t.rec.ID, "existing": true, "task": t.rec}, nil
+			}
+		}
+		e.mu.Unlock()
+	}
+	rec := &TaskRec{ID: randID("t-"), Name: req.str("name"), Argv: argv, Cwd: req.str("cwd"), Env: req.strmap("env"),
+		Recovery: recovery, Key: key}
+	if rec.Name == "" {
+		rec.Name = filepath.Base(argv[0])
+	}
+	if err := e.launchTask(rec, false); err != nil {
+		return nil, err
+	}
+	return map[string]any{"taskId": rec.ID, "existing": false, "task": rec}, nil
+}
+
+func (e *Env) launchTask(rec *TaskRec, resumed bool) error {
+	a := e.a
+	logPath := filepath.Join(mntDir(a), "logs", rec.ID+".log")
+	lg, err := openRingLog(logPath, 2<<20)
+	if err != nil {
+		return err
+	}
+	r, w, _ := os.Pipe()
+	env := map[string]string{"SAR_TASK_ID": rec.ID, "SAR_TASK_KEY": rec.Key}
+	for k, v := range rec.Env {
+		env[k] = v
+	}
+	if resumed {
+		env["SAR_TASK_RESUMED"] = "1"
+	}
+	p, err := e.start(runOpts{kind: "agent", argv: rec.Argv, env: env, cwd: rec.Cwd, stdout: w, stderr: w})
+	w.Close()
+	if err != nil {
+		r.Close()
+		lg.Close()
+		return err
+	}
+	go func() { io.Copy(lg, r); r.Close() }()
+	t := &Task{rec: rec, p: p, log: lg, logPath: logPath}
+	d.mu.Lock()
+	rec.State, rec.Started, rec.Ended, rec.Exit, rec.Signal, rec.Reason = "running", now(), 0, nil, "", ""
+	rec.Runs++
+	if a.task(rec.ID) == nil {
+		a.Tasks = append(a.Tasks, rec)
+	}
+	a.pruneTasks()
+	a.Interrupted = nil
+	d.save()
+	d.mu.Unlock()
+	e.mu.Lock()
+	e.tasks[rec.ID] = t
+	e.mu.Unlock()
+	updateWakelock()
+	go func() {
+		p.wait(0)
+		lg.Close()
+		d.mu.Lock()
+		rec.Ended = now()
+		code := p.status.ExitStatus()
+		switch {
+		case t.stopping != "":
+			rec.State, rec.Reason = "stopped", t.stopping
+			if t.stopping == "cancelled" {
+				rec.State = "cancelled"
+			}
+		case p.status.Signaled():
+			rec.State, rec.Signal = "exited", p.status.Signal().String()
+			code = 128 + int(p.status.Signal())
+			if p.status.Signal() == syscall.SIGKILL && oomHappened(a) {
+				rec.Reason = "memory limit"
+				a.Limited = &Event{At: now(), Kind: "resource-limited", Reason: "memory limit reached"}
+				a.event("resource-limited", "task "+rec.Name+" killed at the memory limit")
+			}
+		default:
+			rec.State = "exited"
+		}
+		rec.Exit = &code
+		d.save()
+		d.mu.Unlock()
+		updateWakelock()
+	}()
+	return nil
+}
+
+func oomHappened(a *Agent) bool {
+	b, _ := os.ReadFile(memcgDir(a) + "/memory.failcnt")
+	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return n > 0
+}
+
+func (e *Env) taskViews() []any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []any
+	for _, t := range e.a.Tasks {
+		v := map[string]any{"taskId": t.ID, "name": t.Name, "state": t.State, "recovery": t.Recovery, "key": t.Key,
+			"started": t.Started, "runs": t.Runs}
+		if t.Ended > 0 {
+			v["ended"] = t.Ended
+		}
+		if t.Exit != nil {
+			v["exit"] = *t.Exit
+		}
+		if t.Signal != "" {
+			v["signal"] = t.Signal
+		}
+		if t.Reason != "" {
+			v["reason"] = t.Reason
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (e *Env) taskLogs(req Req) (map[string]any, error) {
+	id := req.str("taskId")
+	d.mu.Lock()
+	rec := e.a.task(id)
+	d.mu.Unlock()
+	if rec == nil {
+		return nil, oe("not-found", "no such task")
+	}
+	tail := int64(req.num("tail", 65536))
+	if tail > 2<<20 {
+		tail = 2 << 20
+	}
+	b, dropped := readLogTail(filepath.Join(mntDir(e.a), "logs", id+".log"), tail)
+	return map[string]any{"taskId": id, "output": string(b), "droppedBytes": dropped, "state": rec.State}, nil
+}
+
+func (e *Env) taskCancel(req Req) (map[string]any, error) {
+	id := req.str("taskId")
+	if id == "" {
+		id = req.str("sessionId")
+		if id != "" {
+			return e.sessionClose(req)
+		}
+	}
+	e.mu.Lock()
+	t := e.tasks[id]
+	e.mu.Unlock()
+	if t == nil || t.p.exited() {
+		return nil, oe("not-found", "no running task %s", id)
+	}
+	t.stopping = "cancelled"
+	syscall.Kill(-t.p.pid, syscall.SIGTERM)
+	syscall.Kill(t.p.pid, syscall.SIGTERM)
+	if !t.p.wait(5 * time.Second) {
+		syscall.Kill(-t.p.pid, syscall.SIGKILL)
+		syscall.Kill(t.p.pid, syscall.SIGKILL)
+		t.p.wait(2 * time.Second)
+	}
+	return map[string]any{"taskId": id, "state": "cancelled"}, nil
+}
+
+// ---- interactive sessions ----
+
+func (e *Env) sessionOpen(req Req) (map[string]any, error) {
+	if _, err := e.ensureUp(); err != nil {
+		return nil, err
+	}
+	name := req.str("name")
+	if name == "" {
+		name = "main"
+	}
+	e.mu.Lock()
+	for _, s := range e.sessions {
+		if s.Name == name && !s.p.exited() {
+			e.mu.Unlock()
+			return map[string]any{"sessionId": s.ID, "existing": true}, nil
+		}
+	}
+	e.mu.Unlock()
+	m, slavePath, err := openPTY()
+	if err != nil {
+		return nil, err
+	}
+	os.Chown(slavePath, e.a.agentUID(), e.a.agentUID())
+	sl, err := os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	setWinsize(m, int(req.num("cols", 120)), int(req.num("rows", 40)))
+	argv, _ := argvFrom(req)
+	if argv == nil {
+		argv = []string{"/bin/bash", "-l"}
+	}
+	p, err := e.start(runOpts{kind: "agent", argv: argv, cwd: req.str("cwd"), stdin: sl, stdout: sl, stderr: sl, ctty: true})
+	sl.Close()
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	s := &Session{ID: randID("s-"), Name: name, p: p, master: m, out: newOutBuf(256 << 10), Started: now()}
+	go func() { io.Copy(s.out, m); s.out.close() }()
+	go func() { p.wait(0); s.out.close(); updateWakelock() }()
+	e.mu.Lock()
+	e.sessions[s.ID] = s
+	e.mu.Unlock()
+	updateWakelock()
+	return map[string]any{"sessionId": s.ID, "existing": false}, nil
+}
+
+func (e *Env) session(req Req) (*Session, error) {
+	id := req.str("sessionId")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if s := e.sessions[id]; s != nil {
+		return s, nil
+	}
+	for _, s := range e.sessions {
+		if s.Name == req.str("name") && req.str("name") != "" {
+			return s, nil
+		}
+	}
+	return nil, oe("not-found", "no such session")
+}
+
+func (e *Env) sessionWrite(req Req) (map[string]any, error) {
+	s, err := e.session(req)
+	if err != nil {
+		return nil, err
+	}
+	if s.p.exited() {
+		return nil, oe("interrupted", "session has ended")
+	}
+	var b []byte
+	if v := req.str("dataB64"); v != "" {
+		b, _ = base64.StdEncoding.DecodeString(v)
+	} else {
+		b = []byte(req.str("data"))
+	}
+	_, err = s.master.Write(b)
+	return map[string]any{"written": len(b)}, err
+}
+
+func (e *Env) sessionRead(req Req) (map[string]any, error) {
+	s, err := e.session(req)
+	if err != nil {
+		return nil, err
+	}
+	wait := time.Duration(req.num("waitMs", 0)) * time.Millisecond
+	if wait > 30*time.Second {
+		wait = 30 * time.Second
+	}
+	data, next, dropped, eof := s.out.read(int64(req.num("since", 0)), wait, 1<<20)
+	res := map[string]any{"sessionId": s.ID, "data": string(data), "next": next, "droppedBytes": dropped, "ended": eof && s.p.exited()}
+	if s.p.exited() {
+		res["exit"] = s.p.status.ExitStatus()
+	}
+	return res, nil
+}
+
+func (e *Env) sessionResize(req Req) (map[string]any, error) {
+	s, err := e.session(req)
+	if err != nil {
+		return nil, err
+	}
+	setWinsize(s.master, int(req.num("cols", 120)), int(req.num("rows", 40)))
+	return map[string]any{}, nil
+}
+
+func (e *Env) sessionClose(req Req) (map[string]any, error) {
+	s, err := e.session(req)
+	if err != nil {
+		return nil, err
+	}
+	syscall.Kill(-s.p.pid, syscall.SIGHUP)
+	syscall.Kill(s.p.pid, syscall.SIGHUP)
+	if !s.p.wait(3 * time.Second) {
+		syscall.Kill(-s.p.pid, syscall.SIGKILL)
+		syscall.Kill(s.p.pid, syscall.SIGKILL)
+	}
+	s.master.Close()
+	e.mu.Lock()
+	delete(e.sessions, s.ID)
+	e.mu.Unlock()
+	return map[string]any{"sessionId": s.ID, "state": "closed"}, nil
+}
+
+func (e *Env) sessionViews() []any {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []any
+	for _, s := range e.sessions {
+		v := map[string]any{"sessionId": s.ID, "name": s.Name, "started": s.Started, "running": !s.p.exited()}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (e *Env) busy() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, t := range e.tasks {
+		if !t.p.exited() {
+			return true
+		}
+	}
+	for _, s := range e.sessions {
+		if !s.p.exited() {
+			return true
+		}
+	}
+	if e.gui != nil && e.gui.State == "running" {
+		return true
+	}
+	return false
+}
+
+// stopEverything kills every process of the environment (cgroup.kill), marks running tasks with reason, and
+// tears the namespaces down. Data stays.
+func (e *Env) stopEverything(reason string) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	a := e.a
+	e.mu.Lock()
+	for _, t := range e.tasks {
+		if !t.p.exited() {
+			t.stopping = reason
+		}
+	}
+	if e.gui != nil {
+		e.gui.stopping = true
+	}
+	e.mu.Unlock()
+	cg := cgroupDir(a)
+	os.WriteFile(cg+"/cgroup.freeze", []byte("0"), 0644)
+	os.WriteFile(cg+"/cgroup.kill", []byte("1"), 0644)
+	deadline := time.Now().Add(revokeBound)
+	for time.Now().Before(deadline) {
+		b, _ := os.ReadFile(cg + "/cgroup.procs")
+		if strings.TrimSpace(string(b)) == "" {
+			break
+		}
+		for _, l := range strings.Fields(string(b)) {
+			pid, _ := strconv.Atoi(l)
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	e.mu.Lock()
+	for _, t := range e.tasks {
+		t.p.wait(time.Second)
+	}
+	for id, s := range e.sessions {
+		s.master.Close()
+		delete(e.sessions, id)
+	}
+	if e.gui != nil {
+		if e.gui.anchor != nil {
+			syscall.Kill(e.gui.anchor.pid, syscall.SIGKILL)
+		}
+		e.gui.State = "stopped"
+		e.gui.Reason = reason
+		e.gui.Takeover = false
+	}
+	for port, x := range e.exposes {
+		x.ln.Close()
+		delete(e.exposes, port)
+	}
+	anchor := e.anchor
+	e.up = false
+	e.mu.Unlock()
+	if anchor != nil {
+		syscall.Kill(anchor.pid, syscall.SIGKILL)
+		anchor.wait(2 * time.Second)
+	}
+	envNetDown(a)
+	updateWakelock()
+}
+
+func (e *Env) setFrozen(frozen bool) {
+	v := "0"
+	if frozen {
+		v = "1"
+	}
+	os.WriteFile(cgroupDir(e.a)+"/cgroup.freeze", []byte(v), 0644)
+}
+
+// loopMount attaches img to a free loop device and mounts it. Loop device nodes appear asynchronously on
+// Android, so the attach is retried.
+func loopMount(img, dir string, flags uintptr, ro bool) error {
+	var last error
+	for i := 0; i < 8; i++ {
+		args := []string{"/system/bin/losetup", "-f", "--show"}
+		if ro {
+			args = append(args, "-r")
+		}
+		out, err := run(10*time.Second, append(args, img)...)
+		if err != nil {
+			last = err
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		loop := strings.TrimSpace(out)
+		if err := syscall.Mount(loop, dir, "ext4", flags, ""); err != nil {
+			last = err
+			run(5*time.Second, "/system/bin/losetup", "-d", loop)
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		return nil
+	}
+	return last
+}
+
+// label gives runtime storage the sard_data_file SELinux type: the kernel's loop worker may read it, and
+// nothing else in the system policy may.
+func label(path string) {
+	syscall.Setxattr(path, "security.selinux", []byte("u:object_r:sard_data_file:s0\x00"), 0)
+}

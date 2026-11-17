@@ -1,0 +1,196 @@
+# System Agent Runtime (SAR)
+
+An Android 14 (AOSP) system capability that lets an app run an AI Agent in a private, persistent Linux workspace
+hosted by the system. After one system prompt ("Allow *App* to run an Agent?"), a compatible app gets:
+
+- a Bash environment with its own Linux user, storage volume and network namespace;
+- a private graphical session with a maintained desktop browser (Chromium), driven through screenshots, clicks and
+  keys, never through the phone's own screen;
+- work that keeps running when the person leaves the app, swipes it away, turns the screen off or restarts the phone;
+- a person who stays in control: watch the Agent's screen, take over and hand back, pause, revoke or delete it from
+  **Settings › Apps › Agent Runtime**.
+
+> **Status: development build, emulator only.** The runtime's own SELinux domain is permissive, root (`adb root`)
+> counts as a system caller, the system app is signed with the public AOSP test key, and the stock emulator kernel
+> lacks PID and user namespaces (see [Deviations and residual risks](#deviations-and-residual-risks)). Do not put
+> this on a phone you rely on.
+
+Everything here was built and accepted on the Android emulator (37.2) with an image made from the AOSP Android 14
+arm64 `default` emulator image. The runtime is part of the system image: it survives a factory reset, the device
+stays SELinux-enforcing, and no developer overlay is involved. The acceptance run, 166 checks across 31 scenarios,
+and its limits are in [ACCEPTANCE.md](ACCEPTANCE.md). Requirement IDs such as `FR-RUN-03` refer to the product
+requirements the runtime was built against; that document is not published here.
+
+[SkyBot](examples/skybot/) is the first app built on it: it runs its whole backend (a Node server and its bots) in
+the environment and gives its bots a sandbox browser.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Android["Android 14 (AOSP userdebug)"]
+    App["Compatible Agent app<br/>(any app using the SDK)<br/>org.sar.client SDK"]
+    UI["SarSystem app (uid 1000, platform-signed, persistent)<br/>consent · management · viewer/takeover · notification<br/>Force stop / uninstall relay"]
+    D["sard (init service, root)<br/>identity · lifecycle · tasks · sessions · GUI · network · power"]
+    App -- "/dev/socket/sard<br/>JSON lines, caller = SO_PEERCRED uid" --> D
+    UI -- "system channel" --> D
+  end
+  subgraph Env["One Agent environment (per registered Agent)"]
+    V1["Agent view: uid 70000+2n<br/>base ro+nosuid · /home/agent (own ext4 volume) · own /proc (hidepid) · /run/sar/sar.sock"]
+    V2["GUI view: uid 70001+2n<br/>Xvfb (no TCP, no abstract socket, cookie) · Chromium (setuid sandbox)"]
+    N["own network namespace<br/>10.88.n.2 → NAT; no route to other environments or phone services"]
+  end
+  D --> V1 & V2
+  V1 --- N
+  V2 --- N
+  Base[("sar_base partition (ro ext4)<br/>Debian 13 · Node 22 · Xvfb · xdotool · ImageMagick<br/>Chromium 156 · Noto CJK")] --> V1 & V2
+```
+
+| Part | Path | What it is |
+|---|---|---|
+| Daemon | `sard/` (Go, static linux/arm64, stdlib only) | Contract server, Agent registry, environments, hosted tasks with bounded logs, PTY sessions, graphical session, consent/revoke/delete/pause, Force stop and uninstall handling, restart recovery, power and resource policy; also the in-environment `sar` CLI |
+| Namespace helper | `native/sar-exec.c` (NDK, static) | Builds the Agent and GUI filesystem views (mount/UTS ns, own `/dev`, `/dev/pts`, `/proc hidepid`, `pivot_root`), joins an environment's namespaces, drops to the environment UID (Agent: empty capability bounding set, `no_new_privs`) |
+| System UI | `app/` (Java, platform-signed, `android.uid.system`) | Consent prompt (names app + Agent, discloses background/visual/resource use, hides overlays, obscured touches ignored, back = Don’t allow), Agent Runtime in Settings › Apps (list, per-Agent page), screen viewer with exclusive takeover, delete confirmation, "Agents working" notification, package-event relay. Material 3, see "System UI" below |
+| Base partition | `base/` | `build-base.sh` builds `sar-base.img` (2.0 GB) on a rooted emulator: Debian 13.7, Node 22.23.5, Chromium 156, Noto CJK fonts, a no-password-manager browser policy |
+| SELinux | `sepolicy/` (CIL, loaded by the emulator build), `aosp/sepolicy/` (.te form) | `sard`, `sard_exec`, `sard_socket` (MLS-trusted for apps), `sard_data_file` (loop worker access) |
+| Init | `init/sard.rc` | Service with its own domain and the `/dev/socket/sard` socket, started at `sys.boot_completed` |
+| SDK | `sdk/java/org/sar/client/AgentRuntime.java` | One-file client for apps (detect, register, consent, exec, stream, tasks, sessions, GUI, connect, expose) |
+| Image build | `image/` | `make-system-image.py` writes the runtime into the `system` and `product` partitions of the stock AOSP image (a new system-image directory); `create-avd.sh`, `run-emulator.sh`; developer loop on a running emulator: `build-image.sh`, `update-runtime.sh` (writable-system overlay) |
+| AOSP tree | `Android.bp`, `aosp/` | Soong modules, product makefile, kernel fragment for a real device build (not built here: AOSP needs a Linux x86_64 host) |
+| Tests | `test/`, `probe/` | Probe apps, acceptance suite (`acceptance.py`), clean run from a factory reset (`clean-run.sh`), UI screenshots (`ui_tour.py`) |
+| Example | `examples/skybot/` | End-to-end and demo-recording scripts for SkyBot, an app built on the runtime |
+
+## How it works
+
+- **Zero configuration (FR-UX-01..03, FR-GUI-01).** The userland, display server, browser and fonts ship in a read-only partition; first use downloads nothing and works offline. The only user step is the system prompt.
+- **Identity (FR-ISO-03/05, FR-UNIN-03, FR-USER-01).** The daemon reads the caller's UID from the socket (`SO_PEERCRED`); the system app resolves it to package and signing-certificate SHA-256. Agent id = hash(user, package, certificate, agent name). A supplied id or name never selects another app's Agent. A new signer or another Android user is a different Agent.
+- **Isolation (FR-ISO-*, FR-GUI-11).** Each environment has two Linux UIDs of its own (Agent, GUI), its own ext4 volume (in the user's credential-encrypted storage), its own mount, UTS and network namespaces, its own `/dev/pts` and `/dev/shm`, and `/proc` mounted `hidepid=invisible`. Environments and the phone's own services are unreachable over the network (`FORWARD`/`INPUT` drop). The display listens only on a filesystem socket inside the GUI view, so Agents reach it only through the contract. That is how takeover, pause and revoke block Agent input. No binder, framebuffer, input, camera, audio or personal storage exists inside an environment.
+- **Hosted, continuous execution (FR-RUN-*).** Work runs as children of `sard` in its own cgroup, never in an app's process or cgroup, so the app freezer, recents dismiss and process death don't touch it. `sard` holds a wake lock while any hosted work is live. Force stop (`ACTION_PACKAGE_RESTARTED`) is an intentional stop with no automatic restart. Emergency low battery and overheating pause visibly and resume when the condition clears.
+- **Recovery (FR-REC-*).** Volumes mount only after the user unlocks (CE storage). After a restart, live processes and pages are marked interrupted. Tasks registered with `recovery: rearm` start once more with the same key and `SAR_TASK_RESUMED=1`. Nothing else is replayed. Create, task start (by key) and GUI start are idempotent. Task logs are bounded ring files (2 MB plus rotation, with a dropped-bytes count).
+- **Graphical session (FR-GUI-*).** Each environment runs one Xvfb and one Chromium as its GUI user. Contract operations cover windows, PNG frames, click, drag, scroll, keys and text (CJK through per-character keycode mapping), plus open URL and stop. Display crash and browser crash are distinct states. Takeover is exclusive, and the person's input is never logged.
+- **Revoke, delete, uninstall (FR-REV-*, FR-UNIN-*).** Revoke flips authorization first (immediate refusal), then kills the environment's cgroup within a 5 s bound and keeps files. Delete needs a separate system confirmation. Uninstall stops work and withdraws the Allow. The data stays visible as belonging to an uninstalled app, and the same verified app is offered a restore inside its next consent prompt.
+
+## System UI
+
+The system screens follow the Android design guidelines (Material 3) using only platform APIs, so the app stays a
+framework-only system APK with no AndroidX:
+
+- **Look.** Colors are the Material 3 roles from the device's dynamic palette (`@android:color/system_*_light/dark`,
+  API 34), so the screens match Settings and the wallpaper, in light and dark theme. M3 type scale, 40dp pill
+  buttons with 48dp touch targets, 28dp dialog corners, edge-to-edge drawing with system-bar insets, collapsing
+  large title, adaptive and themed launcher icon, monochrome notification icon. Strings are resources, translated
+  into Simplified Chinese; layouts mirror for right-to-left languages.
+- **Where it lives.** "Agent Runtime" is injected into **Settings › Apps** (and also has a launcher entry). The list
+  shows each Agent with its app icon and state; tapping one opens an App-info-style page: header with a state chip,
+  action tiles (View screen, Pause/Resume, Revoke/Allow), a banner explaining why it stopped or is limited,
+  activity, storage with **Delete workspace**, and details.
+- **Consent.** Modelled on the platform runtime-permission dialog: app icon with the Agent badge, "Allow **App** to
+  run an Agent?", one line each for what it can and can't do, and two stacked buttons of equal weight
+  ("Allow" / "Don’t allow"), so the prompt doesn't nudge.
+- **Delete.** M3 dialog with a hero icon and the destructive action in the error color.
+- **Viewer.** A banner says who has control (tertiary color while the person has it); one primary
+  "Take control" action, then an input field with Send and Enter, and "Hand back".
+- **Notification.** "*App* is working in the background" (or "N Agents are…"), silent, with a Manage action.
+  Dismissing it doesn't stop work.
+
+`test/ui_tour.py` walks every screen with a probe app and saves screenshots (light and dark).
+
+## Build and run
+
+Needs: Android SDK with `platforms/android-34`, build-tools, NDK 26; Go 1.22+; Python 3; e2fsprogs (`debugfs`,
+`brew install e2fsprogs`); the AOSP Android 14 arm64 `default` system image; emulator 37.x (the older 31.x
+emulator hangs SurfaceFlinger on this image).
+
+Build the system image (runtime binaries, system UI app, init service and SELinux module written into the stock
+image's `system` and `product` partitions, labelled; both file systems are checked with `e2fsck`):
+
+```bash
+tools/build-native.sh
+```
+
+```bash
+tools/build-apk.sh --manifest app/AndroidManifest.xml --res app/res --src app/src --out out/SarSystem.apk --platform-key
+```
+
+```bash
+python3 image/make-system-image.py --out ~/Library/Android/sdk/system-images/android-34/sar-v6/arm64-v8a
+```
+
+Create a device on it and boot it (add `--wipe-data` for a factory reset; the runtime stays, it is part of the system):
+
+```bash
+image/create-avd.sh SAR sar-v6
+```
+
+```bash
+image/run-emulator.sh --avd SAR --window
+```
+
+The base partition (`~/Library/Android/sar-images/sar-base.img`) is built once on any rooted arm64 emulator:
+
+```bash
+base/build-base.sh emulator-5580 debian-trixie-arm64-rootfs.tar.xz node-v22-linux-arm64.tar.xz out/
+```
+
+Developer loop without rebuilding the image: boot with `run-emulator.sh --writable`, then
+`image/build-image.sh <serial>` once and `image/update-runtime.sh <serial> [--app]` after changes.
+Full acceptance from a new device: `test/clean-run.sh NAME PORT sar-v6`.
+
+The emulator's QEMU accepts no extra `-drive` disks, so `run-emulator.sh` attaches the base partition as the
+emulator's legacy cache disk (Android 14 does not mount `/cache` on this image). On a device it is the `sar_base`
+logical partition (`aosp/sar.mk`).
+
+## Developer contract (1.0)
+
+Newline-delimited JSON over `/dev/socket/sard` (apps) or `/run/sar/sar.sock` (inside an environment). An app
+declares `<uses-permission android:name="org.sar.permission.USE_AGENT_RUNTIME"/>` to be compatible.
+
+| Operation | Notes |
+|---|---|
+| `hello` | presence, contract version, device support, GUI and browser availability, whether the caller is compatible (FR-DEV-01) |
+| `register`, `consent.request {waitMs}` | system-issued identity; system prompt if undecided |
+| `status` | lifecycle state (`consent-pending`, `denied`, `ready`, `running`, `paused`, `user-controlled`, `resource-limited`, `interrupted`, `unavailable`, `revoked`, `uninstalled`), tasks, sessions, GUI |
+| `env.create` | create or return the environment (`created` tells which) |
+| `exec {cmd\|argv, cwd, env, stdin, stream, timeoutMs}` | exit, stdout, stderr, truncation; `stream` sends stdin raw after the OK line |
+| `task.start {name, argv, recovery: none\|rearm, key}`, `task.list`, `task.logs`, `task.cancel` | hosted tasks; same key → same in-flight task |
+| `session.open/write/read/resize/close` | PTY sessions; reattach by name; `read {since}` reports dropped bytes |
+| `gui.start/status/windows/capture/input/open/stop` | graphical session; `input.action` = move, click, drag, scroll, key, type |
+| `connect {port}` | byte stream to 127.0.0.1:port inside the caller's own environment |
+| `expose {port}` / `accept` | the app serves a port inside its own environment (for example a phone-control server) |
+| `delete` | asks the person for confirmation through the system UI |
+
+Errors: `denied`, `paused`, `user-controlled`, `resource-limited`, `unavailable`, `interrupted`,
+`display-session-crashed`, `browser-crashed`, `unsupported`, `incompatible`, plus `not-found`, `bad-request` and
+`failed`. A command that ran and exited non-zero is a successful exec with a non-zero `exit`.
+
+Inside an environment, `sar --help` lists the CLI (`sar gui capture --out f.png`, `sar gui click X Y`, `sar task start ...`).
+
+## Example: SkyBot
+
+SkyBot (a Flutter app with a Node server, developed separately) uses the runtime when the phone has it and its
+older Termux setup otherwise. Its app detects the runtime, asks once, installs the server bundled in its APK into
+the environment, starts it as a hosted task with `recovery: rearm`, reaches it through `connect`, and reads the
+access token from the environment, so there is no pairing step. Inside the environment every bot gets browser
+tools backed by `gui.*`. `examples/skybot/` has the end-to-end check and the script that records the capability
+demo (12 steps on a factory-fresh device, rendered with `make_video.py`).
+
+## Deviations and residual risks
+
+- **Custom image from the stock build, not compiled from source.** `make-system-image.py` writes the runtime into the stock AOSP image's partitions; nothing in AOSP was recompiled (AOSP needs a Linux x86_64 build host). The Soong and product files in `Android.bp` and `aosp/` describe the source-tree build and are untested. The base partition rides on the emulator's cache disk.
+- **SELinux.** The device stays enforcing; the new `sard` domain is permissive, and processes inside environments run in it. A shipping build needs an enforcing rule set and a separate environment domain.
+- **Kernel.** The stock GKI kernel has no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both for devices.
+- **Root is a system caller.** UID 0 may use system operations (maintenance, acceptance tooling). Root already controls the device.
+- **App-side forwarders.** If an app forwards an environment port to a loopback port in its own process (SkyBot does), other apps on the phone can reach that port; the service behind it must authenticate. Environments themselves are not reachable.
+- **Not measured: the 24-hour runs (A-24H).** Continuity was measured for minutes (screen off, Doze forced, on battery and plugged in). The 24-hour targets stay open until the support matrix is frozen (OD-02).
+- **Thermal and emergency battery pauses** are implemented in code but were not driven by the acceptance suite.
+- **Second-user consent UI.** Isolation between Android users is tested; showing the consent prompt for a secondary user was not.
+- **Open decisions.** OD-01 (orphan retention): data is kept until the person deletes it. OD-02 (support matrix): the defaults are `persist.sar.*` (8 GB volume, 3 GB memory, 8 environments per user, 1024 processes, 5 s revoke bound). OD-03 (page set): the fixtures in `test/fixtures.py` plus `https://example.com/`. (OD-xx are open decisions from the requirements.)
+
+## License and redistribution
+
+The code in this repository is licensed under the [Apache License 2.0](LICENSE).
+
+Built images are deliberately not published. The stock emulator image that `make-system-image.py` patches comes
+from Google's SDK repository under the Android SDK License Agreement, and it contains the GPLv2 Linux kernel; the
+base partition contains Debian, Node.js and Chromium under their own licenses. Each user builds both from their
+own downloads with the scripts here. If you distribute images you build, you take on those licenses' terms.

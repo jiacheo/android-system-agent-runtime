@@ -1,0 +1,48 @@
+; System Agent Runtime SELinux policy (product partition, compiled by init together with the platform policy).
+;
+; Apps (untrusted_app_all) and the system UI (system_app) may connect to /dev/socket/sard; nothing else changes
+; for them. The daemon domain `sard` is declared permissive in this development build so that namespace,
+; mount, loop, cgroup, iptables and process work runs without a full rule set. A shipping build must replace
+; `typepermissive` with an enforcing rule set for sard; see system/README.md "Residual risks".
+
+(type sard)
+(typeattributeset domain (sard))
+(typeattributeset coredomain (sard))
+(typeattributeset mlstrustedsubject (sard))
+(typepermissive sard)
+
+(type sard_exec)
+(roletype object_r sard_exec)
+(typeattributeset file_type (sard_exec))
+(typeattributeset exec_type (sard_exec))
+(typeattributeset system_file_type (sard_exec))
+
+(type sard_socket)
+(roletype object_r sard_socket)
+(typeattributeset file_type (sard_socket))
+(typeattributeset coredomain_socket (sard_socket))
+; apps run with per-app MLS categories: the socket must be reachable from every level, like other app-facing sockets
+(typeattributeset mlstrustedobject (sard_socket))
+
+; Agent volumes and runtime state. The kernel's loop worker reads and writes the volume images.
+(type sard_data_file)
+(roletype object_r sard_data_file)
+(typeattributeset file_type (sard_data_file))
+(typeattributeset data_file_type (sard_data_file))
+(typeattributeset core_data_file_type (sard_data_file))
+(allow kernel sard_data_file (file (read write getattr open)))
+(allow kernel sard (fd (use)))
+
+; init starts the daemon in its own domain and creates its socket
+(allow init sard_exec (file (read getattr map execute open)))
+(allow init sard (process (transition rlimitinh siginh noatsecure)))
+(allow sard sard_exec (file (entrypoint read execute map getattr open execute_no_trans)))
+(allow init sard_socket (sock_file (create setattr unlink getattr)))
+
+; clients
+(allow untrusted_app_all sard_socket (sock_file (write getattr)))
+(allow untrusted_app_all sard (unix_stream_socket (connectto)))
+(allow system_app sard_socket (sock_file (write getattr)))
+(allow system_app sard (unix_stream_socket (connectto)))
+(allow shell sard_socket (sock_file (write getattr)))
+(allow shell sard (unix_stream_socket (connectto)))

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Section header (M3 title-small in the primary color, as in Settings). -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Text.TitleSmall"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:accessibilityHeading="true"
+    android:paddingStart="24dp"
+    android:paddingTop="24dp"
+    android:paddingEnd="24dp"
+    android:paddingBottom="8dp" />

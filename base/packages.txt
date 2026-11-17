@@ -1,0 +1,36 @@
+# Debian 13 (trixie) packages in the System Agent Runtime base. One per line.
+# Shell and tools
+bash
+coreutils
+procps
+psmisc
+less
+file
+jq
+ripgrep
+git
+curl
+wget
+ca-certificates
+openssl
+unzip
+xz-utils
+bzip2
+zip
+python3
+locales
+tzdata
+# Graphical session: virtual X server, input and capture tools
+xvfb
+xauth
+x11-utils
+x11-xserver-utils
+xdotool
+imagemagick
+# Desktop-class browser (maintained Debian chromium, setuid sandbox kept)
+chromium
+# Chinese and English fonts
+fonts-noto-cjk
+fonts-noto-core
+fonts-dejavu-core
+fonts-noto-color-emoji

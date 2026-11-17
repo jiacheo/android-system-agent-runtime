@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Acceptance-test Agent app. Built under several package names and keys to play distinct apps and attackers.
+     The "plain" variant drops the uses-permission below to play an ordinary, incompatible app. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.sar.probe"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <uses-permission android:name="org.sar.permission.USE_AGENT_RUNTIME" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="SAR Probe" android:allowBackup="false">
+        <activity
+            android:name="org.sar.probe.Probe"
+            android:exported="true"
+            android:excludeFromRecents="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+    </application>
+</manifest>

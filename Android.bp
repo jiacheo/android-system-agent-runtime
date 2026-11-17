@@ -1,0 +1,57 @@
+// System Agent Runtime modules for an AOSP source tree. Place this repository's system/ directory at
+// vendor/sar (or symlink it) and inherit sar.mk from the device product. Not built on macOS: AOSP builds
+// need a Linux x86_64 host. The emulator image used for acceptance is produced by image/build-image.sh.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Namespace helper: builds each environment's private filesystem view and enters it as the environment's UID.
+cc_binary {
+    name: "sar-exec",
+    srcs: ["native/sar-exec.c"],
+    cflags: ["-Wall", "-Wextra", "-Werror", "-Wno-unused-result"],
+    static_executable: true,
+    system_ext_specific: true,
+}
+
+// The daemon is Go (static, no cgo). AOSP has no target Go toolchain, so it is built by
+// tools/build-native.sh (GOOS=linux GOARCH=arm64 CGO_ENABLED=0) and checked in to the device tree as a
+// prebuilt by the release process (never committed to this repository: build outputs stay out of Git).
+cc_prebuilt_binary {
+    name: "sard",
+    srcs: ["prebuilt/arm64/sard"],
+    stem: "sard",
+    strip: { none: true },
+    check_elf_files: false,
+    init_rc: ["init/sard.rc"],
+    system_ext_specific: true,
+}
+
+// System-owned consent / management / viewer / takeover UI. Platform-signed, runs as the system UID.
+android_app {
+    name: "SarSystem",
+    srcs: ["app/src/**/*.java"],
+    resource_dirs: ["app/res"],
+    manifest: "app/AndroidManifest.xml",
+    certificate: "platform",
+    platform_apis: true,
+    system_ext_specific: true,
+}
+
+// Client SDK for compatible Agent apps (a single file; apps may also copy it).
+java_library {
+    name: "sar-client",
+    srcs: ["sdk/java/**/*.java"],
+    sdk_version: "current",
+}
+
+// Read-only base userland (Debian, Node 22, Xvfb, Chromium, CJK fonts). Built by base/build-base.sh into
+// sar-base.img and shipped as its own logical partition "sar_base" (see sar.mk). sard finds it by the ext4
+// label "sarbase".
+prebuilt_etc {
+    name: "sar_base_release",
+    src: "base/packages.txt",
+    filename: "sar-base-packages.txt",
+    system_ext_specific: true,
+}

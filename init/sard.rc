@@ -1,0 +1,13 @@
+# System Agent Runtime daemon. Hosted Agent work belongs to this system service, not to any app's process,
+# so leaving, swiping away or losing the app does not stop it (FR-RUN-01/03).
+service sard /system/bin/sard daemon
+    class main
+    user root
+    group root inet
+    seclabel u:r:sard:s0
+    socket sard stream 0666 root root
+    disabled
+
+# Start once the framework is up (the system UI app and package information are needed for consent).
+on property:sys.boot_completed=1
+    start sard

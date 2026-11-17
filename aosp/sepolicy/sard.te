@@ -1,0 +1,21 @@
+# System Agent Runtime daemon (AOSP source form of sepolicy/product_sepolicy.cil, which the emulator
+# build loads). Development state: the daemon domain is permissive. A shipping build must replace the
+# `permissive sard;` line with an enforcing rule set (mount/loop/cgroup/netlink/iptables/process management for
+# the daemon, and a separate domain for processes inside environments). See system/README.md "Residual risks".
+
+type sard, domain, coredomain, mlstrustedsubject;
+type sard_exec, system_file_type, exec_type, file_type;
+type sard_socket, file_type, coredomain_socket, mlstrustedobject;
+type sard_data_file, file_type, data_file_type, core_data_file_type;
+
+init_daemon_domain(sard)
+permissive sard;
+
+# Agent volumes are ext4 images on /data mounted through loop devices: the kernel's loop worker does the I/O.
+allow kernel sard_data_file:file { read write getattr open };
+allow kernel sard:fd use;
+
+# clients: compatible apps and the system UI
+unix_socket_connect(untrusted_app_all, sard, sard)
+unix_socket_connect(system_app, sard, sard)
+unix_socket_connect(shell, sard, sard)

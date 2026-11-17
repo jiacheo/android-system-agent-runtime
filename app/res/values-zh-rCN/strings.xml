@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent 运行时</string>
+    <string name="settings_summary">在后台运行 Agent 的应用</string>
+    <string name="perm_label">使用系统 Agent 运行时</string>
+    <string name="perm_desc">允许应用请求你同意让某个 Agent 在私有的后台工作区中运行。</string>
+    <string name="navigate_up">向上导航</string>
+
+    <string name="consent_title">要允许&lt;b>%1$s&lt;/b>运行 Agent 吗？</string>
+    <string name="consent_subtitle">Agent“%1$s”</string>
+    <string name="consent_cmd">在自己的私有工作区中运行命令、保存文件</string>
+    <string name="consent_bg">离开应用或关闭屏幕后仍会继续工作</string>
+    <string name="consent_gui">使用自己的私有浏览器和屏幕，看不到也无法控制你的屏幕</string>
+    <string name="consent_private">无法访问你的短信、联系人、照片、文件、相机、麦克风、密码或剪贴板</string>
+    <string name="consent_res">会占用存储空间、内存和电量</string>
+    <string name="consent_res_net">会占用存储空间、内存、电量，并使用网络</string>
+    <string name="consent_footer">你可以随时在“设置 › 应用 › Agent 运行时”中暂停、停止或删除它。</string>
+    <string name="consent_restore">恢复此应用卸载时留下的工作区</string>
+    <string name="allow">允许</string>
+    <string name="deny">不允许</string>
+
+    <string name="delete_title">要删除此 Agent 的工作区吗？</string>
+    <string name="delete_body">“%1$s”（%2$s）的文件、浏览器数据和下载内容将被永久删除。其他 Agent 不受影响。</string>
+    <string name="delete_confirm">永久删除</string>
+    <string name="cancel">取消</string>
+
+    <string name="list_intro">Agent 在这部手机上的私有工作区中运行。它们看不到你的屏幕、文件或消息，未经你允许不会运行。</string>
+    <string name="list_section">Agent</string>
+    <string name="list_empty_title">还没有 Agent</string>
+    <string name="list_empty_body">当有应用想运行 Agent 时，会先征求你的同意。</string>
+    <string name="list_about">关于</string>
+    <string name="about_browser">内置浏览器</string>
+    <string name="about_browser_missing">缺少运行时基础镜像</string>
+    <string name="about_runtime">运行时版本</string>
+    <string name="about_linux">Linux 环境</string>
+    <string name="unavailable_title">Agent 运行时不可用</string>
+    <string name="item_summary">%1$s · %2$s</string>
+
+    <string name="state_running">正在工作</string>
+    <string name="state_ready">已允许 · 空闲</string>
+    <string name="state_paused">已暂停</string>
+    <string name="state_user_controlled">由你控制中</string>
+    <string name="state_limited">受系统限制</string>
+    <string name="state_interrupted">已停止 · 文件已保留</string>
+    <string name="state_unavailable">解锁后可用</string>
+    <string name="state_revoked">未允许 · 文件已保留</string>
+    <string name="state_denied">未允许</string>
+    <string name="state_pending">等待你的回复</string>
+    <string name="state_uninstalled">应用已卸载 · 文件已保留</string>
+    <string name="state_retained">已卸载应用留下的工作区</string>
+
+    <string name="agent_name">Agent“%1$s”</string>
+    <string name="action_view">查看屏幕</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">继续</string>
+    <string name="action_revoke">撤销</string>
+    <string name="action_allow">允许</string>
+    <string name="action_delete">删除工作区</string>
+    <string name="section_activity">活动</string>
+    <string name="section_storage">存储</string>
+    <string name="section_details">详细信息</string>
+    <string name="row_tasks">正在运行的任务</string>
+    <string name="row_screen">Agent 屏幕</string>
+    <string name="row_network">网络</string>
+    <string name="row_network_on">应用权限允许联网</string>
+    <string name="row_network_off">无法联网</string>
+    <string name="row_package">应用</string>
+    <string name="row_workspace">工作区</string>
+    <string name="storage_used">已使用 %1$s，共 %2$s</string>
+    <string name="storage_none">尚未创建</string>
+    <string name="screen_running">运行中</string>
+    <string name="screen_starting">正在启动</string>
+    <string name="screen_crashed">意外停止</string>
+    <string name="screen_stopped">关闭</string>
+    <string name="screen_user">开启 · 由你控制中</string>
+    <string name="notice_stopped">已停止：%1$s</string>
+    <string name="notice_paused">已暂停：%1$s</string>
+    <string name="notice_limited">受限：%1$s</string>
+    <string name="stopped_in">%1$d 毫秒内已停止</string>
+
+    <string name="viewer_title">Agent 屏幕</string>
+    <string name="viewer_watching">仅查看，由 Agent 控制。</string>
+    <string name="viewer_control">由你控制中。交还之前，Agent 无法点击或输入。</string>
+    <string name="viewer_unavailable">屏幕不可用：%1$s</string>
+    <string name="viewer_hint">点按屏幕即可点击</string>
+    <string name="take_control">接管控制</string>
+    <string name="hand_back">交还</string>
+    <string name="type_hint">输入到网页中</string>
+    <string name="send">发送</string>
+    <string name="enter_key">回车键</string>
+
+    <string name="notif_channel">Agent 正在工作</string>
+    <string name="notif_channel_desc">Agent 在后台工作时显示</string>
+    <string name="notif_title_one">%1$s 正在后台工作</string>
+    <plurals name="notif_title_many">
+        <item quantity="other">%d 个 Agent 正在后台工作</item>
+    </plurals>
+    <string name="notif_text">关闭此通知不会停止它们。点按即可查看正在运行的内容。</string>
+    <string name="notif_manage">管理</string>
+</resources>

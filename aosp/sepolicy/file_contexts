@@ -1,0 +1,5 @@
+/system_ext/bin/sard                    u:object_r:sard_exec:s0
+/system_ext/bin/sar-exec                u:object_r:sard_exec:s0
+/dev/socket/sard                        u:object_r:sard_socket:s0
+/data/sar(/.*)?                         u:object_r:sard_data_file:s0
+/data/misc_ce/[0-9]+/sar(/.*)?          u:object_r:sard_data_file:s0

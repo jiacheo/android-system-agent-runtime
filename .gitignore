@@ -1,0 +1,13 @@
+# build outputs, test evidence and images (built locally, never committed)
+out/
+test/out/
+*.img
+*.qcow2
+*.apk
+*.idsig
+*.webm
+*.mp4
+*.gif
+__pycache__/
+*.pyc
+.DS_Store
