@@ -1,6 +1,6 @@
 # System Agent Runtime: acceptance results
 
-Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v6` (release: full run from a factory reset, plus re-runs, see below), built from the AOSP Android 14 arm64 `default` image `Android/sdk_phone64_arm64/emu64a:14/UE1A.230829.036.A1/11228894:userdebug/test-keys`. Generated 2026-11-17 by `test/report.py` from the JSON result files in `test/out/` (not committed).
+Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v8` (Android 14; full run from a factory reset). The same build also passed the full suite on Android 15 and 16, see “Results by Android version”. The table below is the Android 14 run, built from the AOSP Android 14 arm64 `default` image `Android/sdk_phone64_arm64/emu64a:14/UE1A.230829.036.A1/11228894:userdebug/test-keys`. Generated 2026-11-17 by `test/report.py` from the JSON result files in `test/out/` (not committed).
 
 **166 checks, 0 failed.** Each row lists the checks that ran for a scenario. Every check is a real operation on the device through a probe app (the public SDK) or the system UI (tapped).
 
@@ -86,14 +86,14 @@ Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar
 
 ### A-KILL
 
-- pass app process lost (crash, not Force stop) — pid 2578 -> '3723' (Android may relaunch the activity)
+- pass app process lost (crash, not Force stop) — pid 2582 -> '3738' (Android may relaunch the activity)
 - pass hosted work kept progressing — 5 -> 15 lines in 10 s
 - pass reopened app reconnects to the same environment
 
 ### A-FORCE
 
 - pass running work stopped — task stopped, procs []
-- pass stop visible with reason — {"at": 1794882031706, "kind": "interrupted", "reason": "Force stop in Settings"}
+- pass stop visible with reason — {"at": 1794892479694, "kind": "interrupted", "reason": "Force stop in Settings"}
 - pass Allow kept
 - pass files kept and no silent restart
 - pass app can start new work later
@@ -144,8 +144,8 @@ Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar
 
 - pass revoked from the system management view
 - pass new commands refused — permission was revoked
-- pass further graphical input refused — 10.2 s after the tap (two probe round-trips)
-- pass running work stopped within the documented bound — all work stopped in 196 ms (bound 5000 ms)
+- pass further graphical input refused — 12.1 s after the tap (two probe round-trips)
+- pass running work stopped within the documented bound — all work stopped in 101 ms (bound 5000 ms)
 - pass files kept
 
 ### A-DEL
@@ -177,16 +177,16 @@ Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar
 - pass no duplicated side effect
 - pass graphical session marked interrupted, not replayed
 - pass browser profile preserved — profile:kept:cookie=true - Chromium
-- pass runtime was updated — sard/1.0.0 -> sard/1.0.1-update
+- pass runtime was updated — sard/1.1.0 -> sard/1.0.1-update
 
 ### A-STORAGE
 
-- pass growth bounded by the environment ceiling — 123088896 bytes (123 MB, 117 MiB) copied, 0.444946 s, 277 MB/s
+- pass growth bounded by the environment ceiling — 123088896 bytes (123 MB, 117 MiB) copied, 0.337597 s, 365 MB/s
 exit=0
 /bin/bash: line 1: echo: write error: No space left on device
 
-- pass device storage not exhausted — data free 15446820 KB
-- pass visible as resource-limited — {"at": 1794882554153, "kind": "resource-limited", "reason": "storage nearly full"}
+- pass device storage not exhausted — data free 15338472 KB
+- pass visible as resource-limited — {"at": 1794893000395, "kind": "resource-limited", "reason": "storage nearly full"}
 - pass other Agents unaffected
 
 ### A-DEDUP
@@ -259,7 +259,7 @@ exit=0
 
 ### A-GUI-FILES
 
-- pass upload from the Agent volume — uploaded:upload-ok-6082 - Chromium
+- pass upload from the Agent volume — uploaded:upload-ok-12035 - Chromium
 - pass download landed in the Agent volume — downloaded report 中文
 - pass files persist after the app is gone
 - pass download did not escape to personal storage — 0
@@ -275,8 +275,8 @@ exit=0
 
 ### A-GUI-SCREEN
 
-- pass visual work advanced with the screen off and another app in front — tick 0 -> 46
-- pass phone foreground left to the user — topResumedActivity=ActivityRecord{b2f4702 u0 com.android.settings/.Settings t19}
+- pass visual work advanced with the screen off and another app in front — tick 0 -> 45
+- pass phone foreground left to the user — topResumedActivity=ActivityRecord{85c2ddb u0 com.android.settings/.Settings t19}
 - pass no viewer, no accessibility service used
 
 ### A-GUI-ATTACH
@@ -303,26 +303,47 @@ exit=0
 - pass after hand-back the Agent may resume
 - pass secret not in runtime logs, task logs or system log
 
-## How the run was made
+## Results by Android version
 
-Image: **v6** (`sar-v6`), the release image. It is v4 plus the Material 3 system UI (consent prompt, Agent
-Runtime in Settings › Apps with a page per Agent, delete dialog, viewer, notification) and `sys.list` reporting the
-runtime version. Every table row comes from v6.
+One build of the runtime (`sard` 1.1.0, the Material 3 system app) was written into the stock AOSP arm64 `default`
+emulator image of each version and accepted with `test/clean-run.sh` on a new device: first boot (factory
+state), factory reset (`-wipe-data`; the runtime survives because it is part of the system), then every scenario in
+order on that one device. Emulator 37.2, SELinux enforcing, no developer overlay.
 
-`test/clean-run.sh SAR_V6 5592 sar-v6` ran these steps:
-1. Create a new AVD on the System Agent Runtime system image.
-2. First boot (factory state).
-3. Factory reset (`-wipe-data`); the runtime is still there afterwards because it is part of the system.
-4. Every scenario, in order, on that one device.
+| Android | Stock image (build) | Kernel | SAR image | Result |
+|---|---|---|---|---|
+| 14 (API 34) | `UE1A.230829.036.A1` (`arm64-v8a-34_r04`) | 6.1.23-android14 | `sar-v8` | 166 checks, 0 failed |
+| 15 (API 35) | `AE3A.240806.019` (`arm64-v8a-35_r02`) | 6.6.30-android15 | `sar-a15c` | 166 checks, 0 failed |
+| 16 (API 36) | `BE2A.250530.026.D1` (`arm64-v8a-36_r02`) | 6.6.66-android15 | `sar-a16b` | 166 checks, 0 failed |
 
-That run had 155 checks, 4 failed. None of the failures was in the runtime. Each affected scenario was re-run on the
-same device and its newest result is the one shown:
-- **A-DEL (UI test helper).** After Cancel in the delete dialog, the person is still on the Agent's page. The helper
-  looked for the Agent list instead. It now recognises the page.
-- **A-GUI-CRASH (timing).** Chromium writes localStorage to disk a few seconds after a page sets it, and the test
-  killed the browser within that window. The re-run passed with nothing changed.
-- **A-UNIN (emulator).** The emulator that A-UPDATE restarts on the update image stopped responding to adb part way
-  through. The device was booted again on v6 and the scenario re-run.
+The detailed table above is the Android 14 run. The other two runs' evidence files are kept in `test/out/`
+with the Android 14 one (not committed).
+
+### What changed to support Android 15 and 16
+
+- **Environment UIDs (Android 15).** Android 15 enables netd's eBPF `BACKGROUND` firewall chain, an allow-list that
+  drops egress from non-system UIDs that ActivityManager has not allow-listed. Environments ran as 70000+2n, app-range
+  UIDs nothing allow-lists, so they had no network (first Android 15 run: A-GUI-NET and A-NET failed, 162 of 166).
+  Environments now use Android's OEM-reserved system AID block (default 5000+2n, `persist.sar.uid_base`), which netd
+  passes through its allow-list chains. Workspaces created under the old UIDs are re-owned once when they mount;
+  checked by moving the Android 14 v6 device (data from the earlier runs) to v8: 331 entries re-owned from
+  70008/70009 to 5008/5009, files intact, network working. The same check was done on Android 15.
+- **Memory cgroup (Android 16).** Android 16 moved the memory controller from cgroup v1 (`/dev/memcg`) to the cgroup
+  v2 hierarchy; `/dev/memcg` is an empty directory there, and every process start failed (first Android 16 run). The
+  runtime now detects which one is mounted; on cgroup v2 the environment's own cgroup carries `memory.max` with
+  `memory.swap.max = 0`, so the limit stays hard.
+- **Product SELinux files (Android 16).** Android 16 ships (empty) `product_sepolicy.cil` and
+  `product_file_contexts`. The image builder merges the runtime's policy into existing files instead of adding new
+  ones.
+
+### Test fixes in this round
+
+- **A-DEL.** After Cancel in the delete dialog the person is still on the Agent's page; the helper looked for the
+  Agent list. It now recognises the page.
+- **A-GUI-CRASH.** It failed intermittently on Android 14 and 15: the restarted browser did not have the page's
+  localStorage value. Chromium writes localStorage to disk a few seconds after a page sets it, and a crash loses what
+  is not written yet (in any browser). The test now waits until the value is in the profile's LevelDB files before it
+  crashes the browser; in the Android 15 run that wait took 2 s. All three runs passed.
 
 People's actions were done by tapping the real system UI:
 - "Allow" and "Don’t allow" in the consent prompt.
@@ -338,14 +359,16 @@ Scripted visual agent. In the GUI form, CJK, files and crash scenarios, the test
 
 [SkyBot](examples/skybot/) is a separate Agent app (Flutter client, Node server) that runs its whole backend on the runtime. Its scripts are in `examples/skybot/`.
 
-On a factory-fresh v6 device (`examples/skybot/demo.py`, recorded), the SkyBot APK was installed and opened:
+On a factory-fresh Android 14 device (`examples/skybot/demo.py`, recorded, runtime 1.0 with the Material 3 UI), the SkyBot APK was installed and opened:
 - **Setup.** One system prompt ("Allow SkyBot to run an Agent?") was tapped Allow. The app then did the rest by itself: it installed the bundled server into its environment, started it as hosted task `skybot-server` (`recovery: rearm`), forwarded `127.0.0.1:8787`, and paired automatically. No Termux, no pairing code, no settings.
 - **Server inside the environment.** `/health` reports `sandbox: true`, and the `skybrowser` MCP is registered for the bots.
 - **Visual task with the real model.** A DeepSeek key was set through the API, never logged. The bot was asked in the chat to open a web page in its sandbox browser and report what it read from a screenshot. It answered from the frame.
 - **Takeover.** From Agent Runtime › SkyBot › View screen, the person took control, typed a URL into the Agent's browser, and handed back.
 - **Survives the app and a restart.** The server kept running after the app was swiped away. After a device restart it was re-armed by the runtime without opening the app.
 
-## Not covered by this run
+SkyBot itself was not re-run on Android 15 or 16; the runtime contract it uses is covered there by the suite.
+
+## Not covered by these runs
 
 - **A-24H** (24-hour continuous progress, battery and plugged-in, with a graphical variant) was not run. A-SCREEN measured minutes, not hours: screen off, Doze forced to IDLE, on battery and plugged in. The 24-hour target belongs to the frozen support matrix (OD-02).
 - Thermal and emergency-battery pauses are implemented but were not triggered.

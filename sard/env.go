@@ -169,15 +169,23 @@ func (e *Env) ensureUp() (created bool, err error) {
 	if err := writeRunFiles(a); err != nil {
 		return false, err
 	}
-	os.MkdirAll(cgroupDir(a), 0755)
-	os.MkdirAll(memcgDir(a), 0755)
 	memMB, _ := strconv.Atoi(sysprop("persist.sar.env_memory_mb", "3072"))
 	// A hard ceiling: without this, Android's zram absorbs the excess and the environment just slows down
 	// instead of reaching a visible resource-limited state.
 	limit := []byte(strconv.Itoa(memMB << 20))
-	os.WriteFile(memcgDir(a)+"/memory.swappiness", []byte("0"), 0644)
-	os.WriteFile(memcgDir(a)+"/memory.limit_in_bytes", limit, 0644)
-	os.WriteFile(memcgDir(a)+"/memory.memsw.limit_in_bytes", limit, 0644) // where the kernel accounts swap
+	if memcgV1() {
+		os.MkdirAll(cgroupDir(a), 0755)
+		os.MkdirAll(memcgDir(a), 0755)
+		os.WriteFile(memcgDir(a)+"/memory.swappiness", []byte("0"), 0644)
+		os.WriteFile(memcgDir(a)+"/memory.limit_in_bytes", limit, 0644)
+		os.WriteFile(memcgDir(a)+"/memory.memsw.limit_in_bytes", limit, 0644) // where the kernel accounts swap
+	} else {
+		// cgroup v2 (Android 16+): the environment's own cgroup carries the limit; no swap, so it stays hard.
+		os.WriteFile(cgroupRoot+"/cgroup.subtree_control", []byte("+memory"), 0644)
+		os.MkdirAll(cgroupDir(a), 0755)
+		os.WriteFile(cgroupDir(a)+"/memory.max", limit, 0644)
+		os.WriteFile(cgroupDir(a)+"/memory.swap.max", []byte("0"), 0644)
+	}
 
 	root := filepath.Join(runDir(a), "agent-root")
 	os.MkdirAll(root, 0755)
@@ -364,6 +372,7 @@ func mountVolume(a *Agent) error {
 		}
 	}
 	u, g := a.agentUID(), a.guiUID()
+	reown(m, u, g)
 	// root 0711 so the two environment users can reach their own subtrees only
 	os.Chmod(m, 0711)
 	mk := func(p string, uid, gid int, mode os.FileMode) {
@@ -377,6 +386,51 @@ func mountVolume(a *Agent) error {
 	mk(filepath.Join(m, "logs"), 0, 0, 0700)               // hosted-task logs (read through the contract)
 	os.RemoveAll(filepath.Join(m, "lost+found"))
 	return nil
+}
+
+// reown moves a volume's files to the environment's current UIDs when they were created under other ones (runtime
+// 1.0 used 70000+2n; persist.sar.uid_base may also have changed). The home directory's owner tells the old agent
+// UID; the old GUI UID is the next one. Runs once: afterwards the home directory already has the current owner.
+func reown(m string, u, g int) {
+	st, err := os.Stat(filepath.Join(m, "home"))
+	if err != nil {
+		return
+	}
+	old := int(st.Sys().(*syscall.Stat_t).Uid)
+	if old == u || old == 0 {
+		return
+	}
+	n := 0
+	filepath.Walk(m, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		sys := fi.Sys().(*syscall.Stat_t)
+		fu, fg := int(sys.Uid), int(sys.Gid)
+		nu, ng := fu, fg
+		switch fu {
+		case old:
+			nu = u
+		case old + 1:
+			nu = g
+		}
+		switch fg {
+		case old:
+			ng = u
+		case old + 1:
+			ng = g
+		}
+		if nu != fu || ng != fg {
+			if os.Lchown(p, nu, ng) == nil {
+				n++
+				if fi.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 && fi.Mode()&os.ModeSymlink == 0 {
+					os.Chmod(p, fi.Mode()) // chown clears set-id bits; keep the file's own mode
+				}
+			}
+		}
+		return nil
+	})
+	logf("volume %s re-owned from uid %d/%d to %d/%d (%d entries)", m, old, old+1, u, g, n)
 }
 
 func unmountVolume(a *Agent) {
@@ -484,8 +538,11 @@ func (e *Env) start(o runOpts) (*proc, error) {
 		nproc = 1024
 	}
 	args := []string{execHelper, "enter", "--pid", strconv.Itoa(pid), "--uid", strconv.Itoa(uid), "--gid", strconv.Itoa(uid),
-		"--groups", strings.Join(groups, ","), "--cgroup", cgroupDir(a), "--memcg", memcgDir(a),
+		"--groups", strings.Join(groups, ","), "--cgroup", cgroupDir(a),
 		"--nproc", strconv.Itoa(nproc), "--oom", "200", "--setsid"}
+	if memcgV1() {
+		args = append(args, "--memcg", memcgDir(a)) // on cgroup v2 the --cgroup directory carries memory too
+	}
 	if o.kind != "gui" {
 		args = append(args, "--restrict")
 	}
@@ -702,10 +759,36 @@ func (e *Env) launchTask(rec *TaskRec, resumed bool) error {
 }
 
 func oomHappened(a *Agent) bool {
+	if !memcgV1() {
+		// memory.events: "max N" counts the times the limit was hit (the v1 failcnt), "oom_kill N" the kills
+		b, _ := os.ReadFile(cgroupDir(a) + "/memory.events")
+		for _, l := range strings.Split(string(b), "\n") {
+			f := strings.Fields(l)
+			if len(f) == 2 && (f[0] == "max" || f[0] == "oom_kill") && f[1] != "0" {
+				return true
+			}
+		}
+		return false
+	}
 	b, _ := os.ReadFile(memcgDir(a) + "/memory.failcnt")
 	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 	return n > 0
 }
+
+// memcgV1 tells whether the memory controller is the cgroup v1 hierarchy at /dev/memcg (Android 14, 15). Android
+// 16 moved it into the cgroup v2 hierarchy at /sys/fs/cgroup; /dev/memcg then is a plain directory.
+var memcgV1 = sync.OnceValue(func() bool {
+	b, _ := os.ReadFile("/proc/mounts")
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 4 && f[1] == "/dev/memcg" && f[2] == "cgroup" && strings.Contains(","+f[3]+",", ",memory,") {
+			return true
+		}
+	}
+	return false
+})
+
+const cgroupRoot = "/sys/fs/cgroup/sar"
 
 func (e *Env) taskViews() []any {
 	d.mu.Lock()

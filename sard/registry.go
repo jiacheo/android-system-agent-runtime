@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -87,7 +89,30 @@ func (a *Agent) event(kind, reason string) Event {
 	return e
 }
 
-func (a *Agent) agentUID() int { return a.User*100000 + 70000 + a.Idx*2 }
+// Environment UIDs come from Android's OEM-reserved system AID block (5000-5999). netd's eBPF firewall passes
+// system UIDs (app id below 10000) through its allow-list chains: Doze, standby and, from Android 15, the
+// BACKGROUND chain. An app-range UID that ActivityManager never tracks can never be allow-listed there, so its
+// packets are dropped at socket egress. A device whose vendor AIDs use this block moves it with
+// persist.sar.uid_base (2900..9500). Two UIDs per environment, index below 250.
+const (
+	defaultUIDBase = 5000
+	legacyUIDBase  = 70000 // runtime 1.0 (Android 14 only); volumes created then are re-owned on mount
+)
+
+var uidBaseOnce sync.Once
+var uidBaseVal int
+
+func uidBase() int {
+	uidBaseOnce.Do(func() {
+		uidBaseVal = defaultUIDBase
+		if b, err := strconv.Atoi(sysprop("persist.sar.uid_base", "")); err == nil && b >= 2900 && b+2*250 < 10000 {
+			uidBaseVal = b
+		}
+	})
+	return uidBaseVal
+}
+
+func (a *Agent) agentUID() int { return a.User*100000 + uidBase() + a.Idx*2 }
 func (a *Agent) guiUID() int   { return a.agentUID() + 1 }
 
 func (a *Agent) task(id string) *TaskRec {

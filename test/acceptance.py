@@ -137,6 +137,25 @@ def env_procs(aid):
     return [p for p in s.sh("cat /sys/fs/cgroup/sar/%s/cgroup.procs 2>/dev/null" % aid).split()]
 
 
+def profile_has(ag, text, timeout=60):
+    """Wait until the Agent's browser profile has `text` in its localStorage LevelDB files (written by Chromium)."""
+    d = "/data/sar/mnt/%s/gui/profile/Default/Local\\ Storage/leveldb" % ag.id
+    end = time.time() + timeout
+    while time.time() < end:
+        if s.sh("grep -a -l %s %s/*.log %s/*.ldb 2>/dev/null | head -1" % (text, d, d)).strip():
+            return "%s found after %.0f s" % (text, timeout - (end - time.time()))
+        time.sleep(2)
+    return "%s not on disk after %d s" % (text, timeout)
+
+
+def env_uid(rec, gui=False):
+    """An environment's Linux UID, as sard assigns it: user*100000 + base + 2*idx (+1 for the GUI user). The base is
+    persist.sar.uid_base, default 5000 (the OEM-reserved system AID block)."""
+    base = s.sh("getprop persist.sar.uid_base").strip()
+    base = int(base) if base.isdigit() else 5000
+    return rec.get("user", 0) * 100000 + base + rec["idx"] * 2 + (1 if gui else 0)
+
+
 def lines(ag, path):
     try:
         return int(ag.out("wc -l < %s 2>/dev/null || echo 0" % path).strip() or 0)
@@ -431,7 +450,7 @@ def a_iso():
         time.sleep(1)
         vrec, arec = vic.rec, att.rec
         vtok = secrets[vic.name + vic.pkg]
-        vuid = 70000 + vrec["idx"] * 2
+        vuid = env_uid(vrec)
         vpid = s.sh("pgrep -u %d -f 'sleep 100000'" % vuid).split()
         vpid = vpid[0] if vpid else "0"
         tests = {
@@ -630,7 +649,7 @@ def a_dedup():
     time.sleep(3)
     g3 = gui_ready(ag, "about:blank")
     R.check(S, "after app process loss: same session", g3["gui"]["sessionId"] == g1["gui"]["sessionId"])
-    xvfb = s.sh("pgrep -c -u %d Xvfb" % (70000 + ag.rec["idx"] * 2 + 1)).strip()
+    xvfb = s.sh("pgrep -c -u %d Xvfb" % env_uid(ag.rec, gui=True)).strip()
     R.check(S, "exactly one display server", xvfb == "1", xvfb)
     ag.ok("task.cancel", taskId=t1["taskId"])
 
@@ -793,7 +812,10 @@ def a_gui_crash():
     ag.ok("gui.input", action="click", x=640, y=200)
     ag.ok("gui.input", action="click", x=640, y=600)
     ag.wait_title(r"^form-done")
-    gu = 70000 + ag.rec["idx"] * 2 + 1
+    gu = env_uid(ag.rec, gui=True)
+    # Chromium batches localStorage writes to disk; a crash loses what it has not written yet (in any browser). The
+    # runtime's duty is to keep what is on disk, so crash only once the page's value is in the profile's LevelDB.
+    ev(S, "localStorage on disk before crash", profile_has(ag, "kept"))
     # browser crash
     s.sh("pkill -9 -o -u %d chromium" % gu)  # the oldest chromium process is the browser itself
     time.sleep(4)
@@ -863,19 +885,21 @@ def reboot(update=False):
 
 def system_update():
     """A system update: the same device (AVD, user data kept) boots a newer system image whose runtime is a new
-    build (version 1.0.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
+    build (version 1.1.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
     avd, port = os.environ.get("SAR_AVD"), os.environ.get("SAR_PORT", SERIAL_PORT())
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Library/Android/sdk"))
     tag = os.environ.get("SAR_UPDATE_TAG", "sar-update")
-    img = os.path.join(sdk, "system-images/android-34", tag, "arm64-v8a")
+    api = os.environ.get("SAR_API", "34")  # the update keeps the device's Android version
+    img = os.path.join(sdk, "system-images/android-%s" % api, tag, "arm64-v8a")
     if not os.path.exists(img):
-        subprocess.run("cd %s/system/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.0.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
+        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.1.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
         subprocess.run([sys.executable, os.path.join(root, "image/make-system-image.py"), "--out", img,
+                        "--stock", os.path.join(sdk, "system-images/android-%s/default/arm64-v8a" % api),
                         "--sard", os.path.join(root, "out/sard-update")], check=True, capture_output=True)
     cfg = os.path.expanduser("~/.android/avd/%s.avd/config.ini" % avd)
     text = open(cfg).read()
-    text = re.sub(r"image\.sysdir\.1=.*", "image.sysdir.1=system-images/android-34/%s/arm64-v8a/" % tag, text)
+    text = re.sub(r"image\.sysdir\.1=.*", "image.sysdir.1=system-images/android-%s/%s/arm64-v8a/" % (api, tag), text)
     # an update reboots cleanly (data synced), then the device comes up on the new system image
     s.sh("reboot -p")
     for _ in range(60):

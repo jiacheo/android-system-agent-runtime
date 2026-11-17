@@ -504,8 +504,12 @@ func cleanupLeftovers() {
 			os.WriteFile(filepath.Join("/sys/fs/cgroup/sar", e.Name(), "cgroup.kill"), []byte("1"), 0644)
 		}
 	}
-	os.MkdirAll("/sys/fs/cgroup/sar", 0755)
-	os.MkdirAll("/dev/memcg/sar", 0755)
+	os.MkdirAll(cgroupRoot, 0755)
+	if memcgV1() {
+		os.MkdirAll("/dev/memcg/sar", 0755)
+	} else {
+		os.WriteFile(cgroupRoot+"/cgroup.subtree_control", []byte("+memory"), 0644) // per-environment memory.max
+	}
 	out, _ := run(5*time.Second, "/system/bin/ip", "-o", "link", "show")
 	for _, l := range strings.Split(out, "\n") {
 		f := strings.Fields(l)

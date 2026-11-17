@@ -91,6 +91,20 @@ def lp_partitions(f, base):
     return parts
 
 
+# Files the stock image may already have (Android 16 product partition): ours is appended to theirs.
+MERGED = {"product_sepolicy.cil", "product_file_contexts"}
+
+
+def read_file(img, path):
+    """Contents of a file or directory marker in an ext4 image, or None if the path does not exist."""
+    p = subprocess.run([DEBUGFS, "-R", "stat %s" % path, img], capture_output=True)
+    if p.returncode != 0 or b"not found" in p.stderr.lower() or b"Inode:" not in p.stdout:
+        return None
+    if b"Type: directory" in p.stdout:
+        return b""
+    return subprocess.run([DEBUGFS, "-R", "cat %s" % path, img], capture_output=True).stdout
+
+
 def debugfs(img, cmds):
     script = tempfile.NamedTemporaryFile("w", delete=False, suffix=".debugfs")
     script.write("\n".join(cmds) + "\n")
@@ -147,11 +161,23 @@ def main():
                 if p != part:
                     continue
                 parent, name = os.path.split(path)
+                existing = read_file(work.name, path)
+                if src is None and existing is not None:
+                    continue  # directory already in the stock image (Android 16 ships /etc/selinux in product)
                 cmds.append("cd %s" % parent)
                 if src is None:
                     cmds.append("mkdir %s" % name)
                     kind = 0o040000
                 else:
+                    if existing is not None:
+                        # Android 16 ships (empty) product policy files; a device may ship real ones. Merge ours
+                        # after theirs; the policy hash is replaced so init recompiles the split policy at boot.
+                        if name in MERGED and existing.strip():
+                            merged = tempfile.NamedTemporaryFile("wb", delete=False, suffix="-" + name)
+                            merged.write(existing.rstrip(b"\n") + b"\n\n" + open(src, "rb").read())
+                            merged.close()
+                            src = merged.name
+                        cmds.append("rm %s" % name)
                     cmds.append("write %s %s" % (src, name))
                     kind = 0o100000
                 lab = tempfile.NamedTemporaryFile("wb", delete=False)

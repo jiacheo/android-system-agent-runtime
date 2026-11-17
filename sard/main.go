@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 )
 
-var Version = "1.0.0" // set at build time for updates: -ldflags "-X main.Version=..."
+var Version = "1.1.0" // set at build time for updates: -ldflags "-X main.Version=..."
 const ContractVersion = "1.0"
 
 func main() {

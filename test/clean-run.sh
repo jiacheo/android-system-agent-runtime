@@ -1,12 +1,12 @@
 #!/bin/bash
 # From a factory-fresh device to a full PRD acceptance run, on the System Agent Runtime system image:
-# new AVD on system-images/android-34/<IMAGE_TAG> (make-system-image.py), first boot, factory reset (the runtime must
+# new AVD on system-images/android-$SAR_API/<IMAGE_TAG> (SAR_API defaults to 34) (make-system-image.py), first boot, factory reset (the runtime must
 # survive: it is part of the system), then every acceptance scenario.
 #   test/clean-run.sh AVD_NAME PORT [IMAGE_TAG]
 set -uo pipefail
 NAME=${1:?avd name}
 PORT=${2:-5582}
-TAG=${3:-sar-v6}
+TAG=${3:-sar-v8}
 SER=emulator-$PORT
 SYS=$(cd "$(dirname "$0")/.." && pwd)
 LOG=$SYS/test/out/clean-run-$NAME.log

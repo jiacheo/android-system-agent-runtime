@@ -11,3 +11,6 @@ test/out/
 __pycache__/
 *.pyc
 .DS_Store
+
+# the README demo (the only committed media)
+!docs/media/skybot-sar-demo.gif
