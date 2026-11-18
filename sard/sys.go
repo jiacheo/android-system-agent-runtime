@@ -726,16 +726,24 @@ func findBase() *BaseInfo {
 				break
 			}
 		}
-		if dev == "" {
-			if _, err := os.Stat("/system/sar/sar-base.img"); err == nil {
-				out, err := run(10*time.Second, "/system/bin/losetup", "-r", "-f", "--show", "/system/sar/sar-base.img")
-				if err == nil {
-					dev = strings.TrimSpace(out)
-				}
+		// an image file instead of a partition: in the system image, or (root-module install) in sard's data
+		// directory, labelled so the kernel's loop worker may read it
+		for _, img := range []string{"/system/sar/sar-base.img", filepath.Join(dataDir, "sar-base.img")} {
+			if dev != "" {
+				break
+			}
+			if _, err := os.Stat(img); err != nil {
+				continue
+			}
+			if strings.HasPrefix(img, dataDir) {
+				label(img)
+			}
+			if out, err := run(10*time.Second, "/system/bin/losetup", "-r", "-f", "--show", img); err == nil {
+				dev = strings.TrimSpace(out)
 			}
 		}
 		if dev == "" {
-			logf("base: no partition labelled sarbase; the runtime reports itself unavailable")
+			logf("base: no partition labelled sarbase and no %s; the runtime reports itself unavailable", filepath.Join(dataDir, "sar-base.img"))
 			return nil
 		}
 		if err := syscall.Mount(dev, mnt, "ext4", syscall.MS_RDONLY|syscall.MS_NODEV, "noload"); err != nil {

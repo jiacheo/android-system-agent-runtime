@@ -1,0 +1,34 @@
+# System Agent Runtime SELinux rules for a root module (magiskpolicy statements; Magisk, KernelSU and APatch load
+# them at boot). The same policy as sepolicy/product_sepolicy.cil in a system image, plus: the module's service
+# script (Magisk's "magisk" domain, KernelSU's "su") starts sard in its domain, sard's binaries keep the module's
+# system_file label, and the system UI is a privileged app (priv_app) instead of the system UID.
+
+type sard domain
+typeattribute sard coredomain
+typeattribute sard mlstrustedsubject
+permissive sard
+
+type sard_socket file_type
+typeattribute sard_socket coredomain_socket
+typeattribute sard_socket mlstrustedobject
+
+type sard_data_file file_type
+typeattribute sard_data_file data_file_type
+typeattribute sard_data_file core_data_file_type
+allow kernel sard_data_file file { read write getattr open }
+allow kernel sard fd use
+
+# start: the root framework's service script enters sard's domain on exec (runcon)
+allow magisk sard process { transition rlimitinh siginh noatsecure }
+allow su sard process { transition rlimitinh siginh noatsecure }
+allow sard system_file file { entrypoint read execute map getattr open execute_no_trans }
+
+# clients
+allow untrusted_app_all sard_socket sock_file { write getattr }
+allow untrusted_app_all sard unix_stream_socket connectto
+allow priv_app sard_socket sock_file { write getattr }
+allow priv_app sard unix_stream_socket connectto
+allow system_app sard_socket sock_file { write getattr }
+allow system_app sard unix_stream_socket connectto
+allow shell sard_socket sock_file { write getattr }
+allow shell sard unix_stream_socket connectto

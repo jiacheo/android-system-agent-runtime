@@ -277,7 +277,9 @@ public class SarApp extends Application {
         try {
             return (PackageInfo) PackageManager.class.getMethod("getPackageInfoAsUser", String.class, int.class, int.class)
                     .invoke(pm, pkg, PackageManager.GET_SIGNING_CERTIFICATES, user);
-        } catch (NoSuchMethodException e) {
+        } catch (Exception e) {
+            // Not the system UID (root-module install: a privileged app): the hidden call is unavailable or refused.
+            // The current user's view is what this app can see; the package's certificate is the same in every user.
             return pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
         }
     }

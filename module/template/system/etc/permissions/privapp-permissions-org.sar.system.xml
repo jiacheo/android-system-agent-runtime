@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Privileged permissions of the Agent Runtime app when a root module installs it in /system/priv-app.
+     Android refuses to boot if a privileged app requests a privileged permission that no such file grants, so this
+     list must match the privileged permissions in app/AndroidManifest.xml (build-module.sh checks it). -->
+<permissions>
+    <privapp-permissions package="org.sar.system">
+        <permission name="android.permission.INTERACT_ACROSS_USERS" />
+    </privapp-permissions>
+</permissions>

@@ -23,6 +23,10 @@ device stays SELinux-enforcing, and no developer overlay is involved. Where it f
 such as `FR-RUN-03` refer to the product requirements the runtime was built against; that document is not
 published here.
 
+**Install guides** (no warranty; read the risks first): building SAR into a ROM, for ROM builders and phone
+makers: [INTEGRATION.md](INTEGRATION.md). Installing it on a rooted phone as a Magisk/KernelSU/APatch module, with
+a ready-made prompt for an AI agent to do it: [ROOT-INSTALL.md](ROOT-INSTALL.md).
+
 [SkyBot](examples/skybot/) is the first app built on it: it runs its whole backend (a Node server and its bots) in
 the environment and gives its bots a sandbox browser.
 
@@ -57,6 +61,7 @@ flowchart LR
 | SELinux | `sepolicy/` (CIL, loaded by the emulator build), `aosp/sepolicy/` (.te form) | `sard`, `sard_exec`, `sard_socket` (MLS-trusted for apps), `sard_data_file` (loop worker access) |
 | Init | `init/sard.rc` | Service with its own domain and the `/dev/socket/sard` socket, started at `sys.boot_completed` |
 | SDK | `sdk/java/org/sar/client/AgentRuntime.java` | One-file client for apps (detect, register, consent, exec, stream, tasks, sessions, GUI, connect, expose) |
+| Root module | `module/` | `build-module.sh` packages the same binaries and UI app as a Magisk/KernelSU/APatch module (the UI as a privileged app, SELinux rules as `sepolicy.rule`, `sard` started by `service.sh`, the base image as `/data/sar/sar-base.img`); see [ROOT-INSTALL.md](ROOT-INSTALL.md) |
 | Image build | `image/` | `make-system-image.py` writes the runtime into the `system` and `product` partitions of the stock AOSP image (a new system-image directory); `create-avd.sh`, `run-emulator.sh`; developer loop on a running emulator: `build-image.sh`, `update-runtime.sh` (writable-system overlay) |
 | AOSP tree | `Android.bp`, `aosp/` | Soong modules, product makefile, kernel fragment for a real device build (not built here: AOSP needs a Linux x86_64 host) |
 | Tests | `test/`, `probe/`, `probe-vpn/` | Probe apps and a test VPN (`probe-vpn`: a real `VpnService` with configurable routes, allowed apps and DNS), acceptance suite (`acceptance.py`), clean run from a factory reset (`clean-run.sh`), UI screenshots (`ui_tour.py`) |
@@ -135,6 +140,11 @@ All four: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-b
   `memory.max` + `memory.swap.max = 0` on the environment's own cgroup otherwise (16, 17).
 - **Image build:** `make-system-image.py` adds the runtime's SELinux files to the `product` partition, or merges them
   into the files a release already ships (16, 17).
+
+**Rooted phones, as a root module** ([ROOT-INSTALL.md](ROOT-INSTALL.md)): the same build installed with Magisk on a
+rooted Android 14 emulator (Magisk 26.4) passes the acceptance suite, including a module update and a reboot; the
+details, and one request stall seen once and not reproduced, are under "What was tested" in ROOT-INSTALL.md. Real
+phones, KernelSU, APatch, newer Magisk and rooted Android 15–17 are untested.
 
 **Should fit, not tested.**
 - **Android 14–17 ROMs for real arm64 phones** (a maker's AOSP build, a custom ROM), with a GKI 6.1, 6.6 or 6.12 kernel or

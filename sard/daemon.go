@@ -172,8 +172,50 @@ func listenAppSocket() (net.Listener, error) {
 	ln, err := net.Listen("unix", p)
 	if err == nil {
 		os.Chmod(p, 0666)
+		// what init would do: label it so apps may connect (root-module install; harmless elsewhere)
+		syscall.Setxattr(p, "security.selinux", []byte("u:object_r:sard_socket:s0\x00"), 0)
 	}
 	return ln, err
+}
+
+// installKind is how the runtime was installed: "system" (part of the system image, started by init) or "module"
+// (a Magisk/KernelSU module on a rooted device, started by the module's service script, which sets SARD_INSTALL).
+func installKind() string { return envOr("SARD_INSTALL", "system") }
+
+// uiUID is the UID of the runtime's system UI app (org.sar.system) when it is not the system UID: a root module
+// installs it as a privileged system app signed with the runtime's own key. It is trusted only as the package
+// manager lists it, with the "privapp" or "platform" SELinux seinfo that only an app in the system partition gets;
+// the package name of a system app cannot be taken by another app. -1 when there is none.
+var uiCache struct {
+	sync.Mutex
+	uid int
+	at  time.Time
+}
+
+func uiUID() int {
+	uiCache.Lock()
+	defer uiCache.Unlock()
+	if !uiCache.at.IsZero() && time.Since(uiCache.at) < 30*time.Second {
+		return uiCache.uid
+	}
+	uiCache.uid, uiCache.at = -1, time.Now()
+	if b, err := os.ReadFile("/data/system/packages.list"); err == nil {
+		uiCache.uid = uiUIDFrom(string(b))
+	}
+	return uiCache.uid
+}
+
+// uiUIDFrom reads packages.list ("<package> <uid> <debuggable> <data dir> <seinfo> <gids...>" per line).
+func uiUIDFrom(list string) int {
+	for _, l := range strings.Split(list, "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 5 && f[0] == "org.sar.system" && (strings.Contains(f[4], "privapp") || strings.Contains(f[4], "platform")) {
+			if u, err := strconv.Atoi(f[1]); err == nil && u >= 10000 {
+				return u
+			}
+		}
+	}
+	return -1
 }
 
 func (d *D) save() {
@@ -285,8 +327,9 @@ func (d *D) serve(uc *net.UnixConn, envAgent *Agent) {
 			return
 		}
 		cl.Kind, cl.Agent, cl.User = "env", envAgent, envAgent.User
-	case uid == systemUID || uid == 0:
-		// the system UI app, and root (device maintenance and acceptance tooling: root already controls everything)
+	case uid == systemUID || uid == 0 || uid == uiUID():
+		// the system UI app (the system UID in a system image; its own UID when installed by a root module), and root
+		// (device maintenance and acceptance tooling: root already controls everything)
 		cl.Kind = "system"
 	default:
 		cl.Kind = "app"
@@ -624,7 +667,7 @@ var envAllowedOps = map[string]bool{
 
 func (d *D) hello(cl *Caller) map[string]any {
 	m := map[string]any{
-		"runtime": "sard/" + Version, "contract": ContractVersion, "supported": true,
+		"runtime": "sard/" + Version, "contract": ContractVersion, "supported": true, "install": installKind(),
 		"deviceSupported": d.base != nil,
 		"capabilities":    []string{"bash", "tasks", "sessions", "files", "connect", "expose", "gui", "browser"},
 	}

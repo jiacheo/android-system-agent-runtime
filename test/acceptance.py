@@ -950,8 +950,8 @@ def a_gui_takeover():
     s.sh("input tap %d %d" % ((x1 + x2) // 2, (y1 + y2) // 2))
     s.sh("input text %s" % secret)
     s.tap_text("Send", pkg="org.sar.system")
-    t = ag.wait_title(r"^cjk:", 20)
-    R.check(S, "the person's input reached the page", t and secret in t)
+    t = ag.wait_title(r"^cjk:" + re.escape(secret), 20)  # the title follows the text as it arrives: wait for all of it
+    R.check(S, "the person's input reached the page", t and secret in t, "%s / %s" % (t, ag.titles()))
     s.tap_text("Hand back", pkg="org.sar.system")
     time.sleep(2)
     r2 = ag.call("gui.input", action="key", keys="ctrl+a")
@@ -976,6 +976,20 @@ def system_update():
     build (version 1.2.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
     avd, port = os.environ.get("SAR_AVD"), os.environ.get("SAR_PORT", SERIAL_PORT())
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.environ.get("SAR_INSTALL") == "module":
+        # a root-module install updates by installing a newer module and rebooting (the system image is untouched)
+        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.2.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
+        z = subprocess.run([os.path.join(root, "module/build-module.sh")], check=True, capture_output=True, text=True,
+                           env=dict(os.environ, SAR_MODULE_SARD=os.path.join(root, "out/sard-update"),
+                                    SAR_MODULE_VERSION="1.2.1-update")).stdout.strip().splitlines()[-1]
+        s.adb("push", z, "/data/local/tmp/sar-module-update.zip")
+        s.sh("su -c 'magisk --install-module /data/local/tmp/sar-module-update.zip'")
+        s.sh("reboot")
+        time.sleep(10)
+        s.wait_boot(600)
+        s.root()
+        time.sleep(5)
+        return
     sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Library/Android/sdk"))
     tag = os.environ.get("SAR_UPDATE_TAG", "sar-update")
     api = os.environ.get("SAR_API", "34")  # the update keeps the device's Android version

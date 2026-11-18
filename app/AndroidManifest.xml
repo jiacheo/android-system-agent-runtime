@@ -22,6 +22,12 @@
     <!-- networks' DNS servers for environments that route like their apps (sard asks; it cannot read them itself) -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <!-- tell which app (package, signing certificate) is calling sard; needed when this app is not the system UID
+         (root-module install, where it is a privileged app signed with the runtime's own key) -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- the same for apps in other Android users (a privileged permission: the root module grants it in
+         privapp-permissions-org.sar.system.xml; the system UID has it anyway) -->
+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
 
     <application
         android:label="@string/app_name"
