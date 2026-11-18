@@ -15,6 +15,27 @@ order on that one device. Emulator 37.2, SELinux enforcing, no developer overlay
 The detailed table above is the Android 14 run. The other runs' evidence files are kept in `test/out/` with
 it (not committed).
 
+### Installed as a root module
+
+The same runtime (`sard` 1.2.0, the same system app source) packaged by `module/build-module.sh` and installed with
+`magisk --install-module` on an Android 14 emulator (`arm64-v8a-34_r04`, kernel 6.1.23) rooted with Magisk 26.4
+(rootAVD), SELinux enforcing; run with `SAR_INSTALL=module`. Differences from the system image: the system app is a
+privileged app instead of the system UID, `sard` is started by the module's `service.sh`, and the base image is
+`/data/sar/sar-base.img`. Not from a factory reset: the emulator had been used for earlier runs.
+
+| Run | Result |
+|---|---|
+| Full suite | 175 checks: A-STORAGE and A-UNIN failed because of workspaces left by earlier runs (A-STORAGE stopped early, so 3 of its checks did not run); every other check passed |
+| A-STORAGE and A-UNIN re-run from a clean state | 25 of 25 checks passed |
+
+A-UPDATE ran as a module update (1.2.0 → 1.2.1, new module zip, reboot) and A-PROFILE with a second Android user.
+Two problems found while building the module were fixed before these runs: the privileged app could not identify
+apps in a second Android user (it now gets `INTERACT_ACROSS_USERS` from the module's privileged-permission
+allowlist), and A-GUI-TAKEOVER read the page title before all the typed text had arrived (a test race). In the first
+full run one app request got no reply while the runtime was idle; it did not happen in about ten later runs of the
+same steps, and its cause is unknown. Real phones, KernelSU, APatch, newer Magisk and rooted Android 15–17 were not
+tested. Install guide: `ROOT-INSTALL.md`.
+
 ### What changed to support Android 15, 16 and 17
 
 - **Environment UIDs (Android 15).** Android 15 enables netd's eBPF `BACKGROUND` firewall chain, an allow-list that
@@ -93,4 +114,4 @@ SkyBot itself was not re-run on Android 15, 16 or 17; the runtime contract it us
 - **A-24H** (24-hour continuous progress, battery and plugged-in, with a graphical variant) was not run. A-SCREEN measured minutes, not hours: screen off, Doze forced to IDLE, on battery and plugged in. The 24-hour target belongs to the frozen support matrix (OD-02).
 - Thermal and emergency-battery pauses are implemented but were not triggered.
 - The consent prompt for a secondary Android user was not shown; only isolation between users was tested.
-- These results are from the emulator only, not from phone hardware.
+- These results are from the emulator only (system images and a Magisk-rooted emulator), not from phone hardware.

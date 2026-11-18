@@ -1,7 +1,9 @@
 # System Agent Runtime (SAR)
 
-An Android 14 (AOSP) system capability that lets an app run an AI Agent in a private, persistent Linux workspace
-hosted by the system. After one system prompt ("Allow *App* to run an Agent?"), a compatible app gets:
+An Android 14–17 (AOSP) system capability that lets an app run an AI Agent in a private, persistent Linux workspace
+hosted by the system. It ships two ways from the same source: **built into the ROM** (system image), or
+**installed on a rooted phone as a root module** (Magisk, KernelSU, APatch). After one system prompt ("Allow *App*
+to run an Agent?"), a compatible app gets:
 
 - a Bash environment with its own Linux user, storage volume and network namespace;
 - a private graphical session with a maintained desktop browser (Chromium), driven through screenshots, clicks and
@@ -10,15 +12,17 @@ hosted by the system. After one system prompt ("Allow *App* to run an Agent?"), 
 - a person who stays in control: watch the Agent's screen, take over and hand back, pause, revoke or delete it from
   **Settings › Apps › Agent Runtime**.
 
-> **Status: development build, emulator only.** The runtime's own SELinux domain is permissive, root (`adb root`)
-> counts as a system caller, the system app is signed with the public AOSP test key, and the stock emulator kernels
-> lack PID and user namespaces (see [Deviations and residual risks](#deviations-and-residual-risks)). Do not put
-> this on a phone you rely on.
+> **Status: development build, tested on the emulator only.** The runtime's own SELinux domain is permissive, root
+> counts as a system caller, the system app is signed with a test key (the public AOSP key in the system image, a
+> key you create for the root module), and the stock emulator kernels lack PID and user namespaces (see
+> [Deviations and residual risks](#deviations-and-residual-risks)). The root module can be installed on a real rooted
+> phone, but nobody has done that yet. No warranty: do not put this on a phone you rely on.
 
-Everything here was built and accepted on the Android emulator (37.2) with images made from the AOSP Android 14,
-15, 16 and 17 arm64 `default` emulator images; one build passed the full acceptance suite, 175 checks across 32
-scenarios, on each, from a factory reset. The runtime is part of the system image: it survives a factory reset, the
-device stays SELinux-enforcing, and no developer overlay is involved. Where it fits and what was tested is in
+Everything here was built and accepted on the Android emulator (37.2). Built into system images made from the AOSP
+Android 14, 15, 16 and 17 arm64 `default` emulator images, one build passed the full acceptance suite, 175 checks
+across 32 scenarios, on each, from a factory reset; there the runtime is part of the system image: it survives a
+factory reset, the device stays SELinux-enforcing, and no developer overlay is involved. The same build installed
+as a Magisk module on a rooted Android 14 emulator passed the suite too. Where it fits and what was tested is in
 [Compatibility](#compatibility); the runs and their limits are in [ACCEPTANCE.md](ACCEPTANCE.md). Requirement IDs
 such as `FR-RUN-03` refer to the product requirements the runtime was built against; that document is not
 published here.
@@ -34,7 +38,7 @@ the environment and gives its bots a sandbox browser.
 
 ```mermaid
 flowchart LR
-  subgraph Android["Android 14 (AOSP userdebug)"]
+  subgraph Android["Android 14–17 (system image shown; root module: see below)"]
     App["Compatible Agent app<br/>(any app using the SDK)<br/>org.sar.client SDK"]
     UI["SarSystem app (uid 1000, platform-signed, persistent)<br/>consent · management · viewer/takeover · notification<br/>Force stop / uninstall relay"]
     D["sard (init service, root)<br/>identity · lifecycle · tasks · sessions · GUI · network · power"]
@@ -52,14 +56,29 @@ flowchart LR
   Base[("sar_base partition (ro ext4)<br/>Debian 13 · Node 22 · Xvfb · xdotool · ImageMagick<br/>Chromium 156 · Noto CJK")] --> V1 & V2
 ```
 
+**Installed as a root module**, the runtime itself is the same (`sard`, `sar-exec`, the environments, the contract);
+only how it gets onto the device differs:
+
+| | Built into the ROM | Root module |
+|---|---|---|
+| Files | written into the `system` and `product` partitions | added over `/system` by the root framework at boot; no partition is written |
+| `sard` start | init service (`init/sard.rc`) | the module's `service.sh`, in the same `sard` SELinux domain (`runcon`), restarted if it exits |
+| SELinux rules | CIL in the `product` partition | `sepolicy.rule`, loaded by the root framework |
+| System UI app | system UID (`android.uid.system`), platform key | privileged app (`/system/priv-app`) with its own app UID, signed with the module key; `sard` trusts it by its `packages.list` entry; privileged permissions from `privapp-permissions-org.sar.system.xml` |
+| Base image | `sar_base` partition | `/data/sar/sar-base.img`, loop-mounted read-only by `sard` |
+| Update | a new system image | a new module zip signed with the same key, then a reboot |
+| Removal | a new system image | remove the module and reboot; the base image and workspaces (`/data/sar`, `/data/misc_ce/<user>/sar`) stay until deleted |
+
+The source tree:
+
 | Part | Path | What it is |
 |---|---|---|
 | Daemon | `sard/` (Go, static linux/arm64, stdlib only) | Contract server, Agent registry, environments, hosted tasks with bounded logs, PTY sessions, graphical session, consent/revoke/delete/pause, Force stop and uninstall handling, restart recovery, power and resource policy; also the in-environment `sar` CLI |
 | Namespace helper | `native/sar-exec.c` (NDK, static) | Builds the Agent and GUI filesystem views (mount/UTS ns, own `/dev`, `/dev/pts`, `/proc hidepid`, `pivot_root`), joins an environment's namespaces, drops to the environment UID (Agent: empty capability bounding set, `no_new_privs`) |
-| System UI | `app/` (Java, platform-signed, `android.uid.system`) | Consent prompt (names app + Agent, discloses background/visual/resource use, hides overlays, obscured touches ignored, back = Don’t allow), Agent Runtime in Settings › Apps (list, per-Agent page), screen viewer with exclusive takeover, delete confirmation, "Agents working" notification, package-event relay. Material 3, see "System UI" below |
+| System UI | `app/` (Java; platform-signed, `android.uid.system` in the system image, a privileged app in the root module) | Consent prompt (names app + Agent, discloses background/visual/resource use, hides overlays, obscured touches ignored, back = Don’t allow), Agent Runtime in Settings › Apps (list, per-Agent page), screen viewer with exclusive takeover, delete confirmation, "Agents working" notification, package-event relay. Material 3, see "System UI" below |
 | Base partition | `base/` | `build-base.sh` builds `sar-base.img` (2.0 GB) on a rooted emulator: Debian 13.7, Node 22.23.5, Chromium 156, Noto CJK fonts, a no-password-manager browser policy |
-| SELinux | `sepolicy/` (CIL, loaded by the emulator build), `aosp/sepolicy/` (.te form) | `sard`, `sard_exec`, `sard_socket` (MLS-trusted for apps), `sard_data_file` (loop worker access) |
-| Init | `init/sard.rc` | Service with its own domain and the `/dev/socket/sard` socket, started at `sys.boot_completed` |
+| SELinux | `sepolicy/` (CIL, loaded by the emulator build), `aosp/sepolicy/` (.te form), `module/template/sepolicy.rule` (root module) | `sard`, `sard_exec`, `sard_socket` (MLS-trusted for apps), `sard_data_file` (loop worker access) |
+| Init | `init/sard.rc` | Service with its own domain and the `/dev/socket/sard` socket, started at `sys.boot_completed` (the root module uses `module/template/service.sh` instead) |
 | SDK | `sdk/java/org/sar/client/AgentRuntime.java` | One-file client for apps (detect, register, consent, exec, stream, tasks, sessions, GUI, connect, expose) |
 | Root module | `module/` | `build-module.sh` packages the same binaries and UI app as a Magisk/KernelSU/APatch module (the UI as a privileged app, SELinux rules as `sepolicy.rule`, `sard` started by `service.sh`, the base image as `/data/sar/sar-base.img`); see [ROOT-INSTALL.md](ROOT-INSTALL.md) |
 | Image build | `image/` | `make-system-image.py` writes the runtime into the `system` and `product` partitions of the stock AOSP image (a new system-image directory); `create-avd.sh`, `run-emulator.sh`; developer loop on a running emulator: `build-image.sh`, `update-runtime.sh` (writable-system overlay) |
@@ -113,12 +132,18 @@ framework-only system APK with no AndroidX:
 
 ## Compatibility
 
-SAR is part of the operating system, so it goes wherever you build and sign the system image yourself: the
-emulator, a custom ROM, or a device maker's build. It cannot be added to a retail phone with a locked bootloader.
+SAR is part of the operating system. It goes on a device in one of two ways:
 
-**Tested.** One build (runtime 1.2.0) passed the full acceptance suite (175 checks across 32 scenarios, including the
-VPN scenario) on each of these, from a factory reset, SELinux enforcing ([ACCEPTANCE.md](ACCEPTANCE.md), "Results by
-Android version"):
+- **Built into the ROM:** wherever you build and sign the system image yourself (the emulator, a custom ROM, a
+  device maker's build). Guide: [INTEGRATION.md](INTEGRATION.md).
+- **As a root module:** on a phone already rooted with Magisk, KernelSU or APatch, which needs an unlocked
+  bootloader. Nothing is flashed; the root framework adds SAR at boot. Guide: [ROOT-INSTALL.md](ROOT-INSTALL.md).
+
+Neither works on a retail phone with a locked bootloader.
+
+**Tested, built into the system image.** One build (runtime 1.2.0) passed the full acceptance suite (175 checks
+across 32 scenarios, including the VPN scenario) on each of these, from a factory reset, SELinux enforcing
+([ACCEPTANCE.md](ACCEPTANCE.md), "Results by Android version"):
 
 | Android | Stock AOSP emulator image | Kernel | Memory cgroup | Notes |
 |---|---|---|---|---|
@@ -141,10 +166,11 @@ All four: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-b
 - **Image build:** `make-system-image.py` adds the runtime's SELinux files to the `product` partition, or merges them
   into the files a release already ships (16, 17).
 
-**Rooted phones, as a root module** ([ROOT-INSTALL.md](ROOT-INSTALL.md)): the same build installed with Magisk on a
-rooted Android 14 emulator (Magisk 26.4) passes the acceptance suite, including a module update and a reboot; the
-details, and one request stall seen once and not reproduced, are under "What was tested" in ROOT-INSTALL.md. Real
-phones, KernelSU, APatch, newer Magisk and rooted Android 15–17 are untested.
+**Tested, as a root module** ([ROOT-INSTALL.md](ROOT-INSTALL.md)): the same build installed with Magisk on a
+rooted Android 14 emulator (Magisk 26.4, SELinux enforcing) passes the acceptance suite, including a module update and
+a reboot and a second Android user; the details, and one request stall seen once and not reproduced, are under
+"What was tested" in ROOT-INSTALL.md and in [ACCEPTANCE.md](ACCEPTANCE.md). Real phones, KernelSU, APatch, newer
+Magisk and rooted Android 15–17 are untested.
 
 **Should fit, not tested.**
 - **Android 14–17 ROMs for real arm64 phones** (a maker's AOSP build, a custom ROM), with a GKI 6.1, 6.6 or 6.12 kernel or
@@ -152,13 +178,17 @@ phones, KernelSU, APatch, newer Magisk and rooted Android 15–17 are untested.
   untested), flash the `sar_base` partition, and reserve the UID block in the device's `config.fs` if its vendor
   AIDs use 5000–5999 (or move it with `persist.sar.uid_base`). Nothing has run on phone hardware yet: power
   management, thermal limits and 24-hour continuity are unmeasured there.
+- **Rooted arm64 phones on Android 14–17** with Magisk 20.4+, KernelSU or APatch and a GKI kernel (or any kernel
+  with the required features below): the root module. Its installer checks the Android version, CPU and kernel
+  features and refuses otherwise.
 - **x86_64:** `sard` and `sar-exec` rebuild for it directly (Go, NDK); the base partition must be rebuilt from
   x86_64 Debian, Node.js and Chromium. Not done.
 - **Later Android versions:** releases change platform details SAR depends on (14 → 15 the firewall chain, 15 → 16
   the memory cgroup, 16 → 17 none for the runtime). Expect to re-run the suite and possibly adapt.
 
 **Not suitable as it is.**
-- **Retail phones with a locked bootloader:** Verified Boot rejects a modified system partition.
+- **Retail phones with a locked bootloader:** Verified Boot rejects a modified system partition, and the phone
+  cannot be rooted for the module.
 - **Google-certified (GMS) devices:** the daemon's SELinux domain is permissive, which CTS rejects. It needs an
   enforcing policy first (see "Deviations and residual risks").
 - **Android 13 and older:** the system app uses API 34 platform features (dynamic color roles, predictive back), and
@@ -169,7 +199,7 @@ phones, KernelSU, APatch, newer Magisk and rooted Android 15–17 are untested.
 **Recommended kernel options.** PID and user namespaces (`aosp/kernel/sar.config`) strengthen isolation and enable
 Chromium's namespace sandbox. None of the four GKI emulator kernels has them; `sard` uses them when present.
 
-**Resources.** About 2.7 GB for the base partition; per environment, by default an 8 GB volume (allocated as used),
+**Resources.** About 2.7 GB for the base partition (as a root module, a 2 GB image file in `/data/sar`); per environment, by default an 8 GB volume (allocated as used),
 a 3 GB memory ceiling and 1024 processes; 8 environments per user (`persist.sar.*`).
 
 ## Build and run
@@ -222,6 +252,27 @@ The emulator's QEMU accepts no extra `-drive` disks, so `run-emulator.sh` attach
 emulator's legacy cache disk (Android 14 does not mount `/cache` on this image). On a device it is the `sar_base`
 logical partition (`aosp/sar.mk`).
 
+### Root module
+
+Build the module zip (the same `sard`, `sar-exec` and system UI; the UI is signed with a module key created once in
+`~/.cache/sar/keys/sar-module.*`, which every later update must reuse):
+
+```bash
+module/build-module.sh
+```
+
+The result is `out/sar-module-<version>.zip`. Install it with `sar-base.img` (built as above) as described in
+[ROOT-INSTALL.md](ROOT-INSTALL.md). To run the acceptance suite against a module install, use a rooted arm64
+emulator (for example one rooted with Magisk) with the module installed and the probe apps built
+(`test/build-probes.sh`), then:
+
+```bash
+SAR_INSTALL=module SAR_SERIAL=emulator-5568 SAR_AVD=NAME SAR_PORT=5568 python3 test/acceptance.py
+```
+
+`SAR_INSTALL=module` makes the update scenario install a newer module and reboot instead of booting a newer system
+image.
+
 ## Developer contract (1.0)
 
 Newline-delimited JSON over `/dev/socket/sard` (apps) or `/run/sar/sar.sock` (inside an environment). An app
@@ -257,8 +308,8 @@ display. Steps: Agent Runtime in Settings › Apps, the system consent prompt, o
 a bot (DeepSeek) reading Hacker News in its own browser, the live Agent screen, takeover and hand back, swipe-away,
 pause and resume, a restart with automatic recovery, revoke and delete, dark theme and Chinese.*
 
-SkyBot (a Flutter app with a Node server, developed separately) uses the runtime when the phone has it and its
-older Termux setup otherwise. Its app detects the runtime, asks once, installs the server bundled in its APK into
+SkyBot (a Flutter app with a Node server, developed separately) uses the runtime when the phone has it (built into
+the ROM or installed as a root module; the app sees no difference) and its older Termux setup otherwise. Its app detects the runtime, asks once, installs the server bundled in its APK into
 the environment, starts it as a hosted task with `recovery: rearm`, reaches it through `connect`, and reads the
 access token from the environment, so there is no pairing step. Inside the environment every bot gets browser
 tools backed by `gui.*`. `examples/skybot/` has the end-to-end check and the script that records the capability
@@ -267,7 +318,8 @@ demo (12 steps on a factory-fresh device, rendered with `make_video.py`).
 ## Deviations and residual risks
 
 - **Custom image from the stock build, not compiled from source.** `make-system-image.py` writes the runtime into the stock AOSP image's partitions; nothing in AOSP was recompiled (AOSP needs a Linux x86_64 build host). The Soong and product files in `Android.bp` and `aosp/` describe the source-tree build and are untested. The base partition rides on the emulator's cache disk.
-- **SELinux.** The device stays enforcing; the new `sard` domain is permissive, and processes inside environments run in it. A shipping build needs an enforcing rule set and a separate environment domain.
+- **SELinux.** The device stays enforcing; the new `sard` domain is permissive (in the system image and in the root module's `sepolicy.rule`), and processes inside environments run in it. A shipping build needs an enforcing rule set and a separate environment domain.
+- **Root module.** The root framework (Magisk, KernelSU, APatch) and whoever holds the module signing key are trusted parties: they can change the runtime. The system UI is a privileged app rather than the system UID, so it has `INTERACT_ACROSS_USERS` (from its privileged-permission allowlist) but not the signature-only `INTERACT_ACROSS_USERS_FULL`: it identifies apps in other Android users, but a consent prompt for an app in another user opens in the user in front (untested). The base image is a file in `/data/sar` rather than a verified partition. A system update (OTA) usually removes root and with it the runtime until the phone is re-rooted; workspaces stay.
 - **Kernel.** The stock GKI kernels of all four tested images (6.1.23, 6.6.30, 6.6.66, 6.12.81) have no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both for devices.
 - **Network parity is routing and DNS only.** An Agent's traffic is forwarded, not sent by the app, so it is not
   counted in the app's data usage, and Data Saver, metered-network and per-app background network restrictions do

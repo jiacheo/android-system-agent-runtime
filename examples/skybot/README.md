@@ -1,8 +1,9 @@
 # Example: SkyBot
 
 SkyBot is an AI-bot app (Flutter client, Node server) developed separately from this repository. On a phone with
-the System Agent Runtime it runs its whole backend inside an Agent environment; elsewhere it falls back to its
-Termux setup. These scripts drive it on an emulator built from this repository.
+the System Agent Runtime (built into the ROM, or installed as a root module: the app sees no difference) it runs its
+whole backend inside an Agent environment; elsewhere it falls back to its Termux setup. These scripts drive it on an
+emulator built from this repository.
 
 | Script | What it does |
 |---|---|

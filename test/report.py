@@ -66,7 +66,7 @@ def main():
     total = sum(len(v[1]) for v in best.values())
     failed = sum(1 for v in best.values() for r in v[1] if not r[1])
     lines.append("# System Agent Runtime: acceptance results\n")
-    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v11` (Android 14, runtime 1.2.0; full run from a factory reset). The same build also passed the full suite on Android 15, 16 and 17, see “Results by Android version”. The table below is the Android 14 run, "
+    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v11` (Android 14, runtime 1.2.0; full run from a factory reset). The same build also passed the full suite on Android 15, 16 and 17, see “Results by Android version”, and installed as a root module on a rooted Android 14 emulator, see “Installed as a root module”. The table below is the Android 14 run, "
                  "built from the AOSP Android 14 arm64 `default` image `%s`. Generated %s by `test/report.py` "
                  "from the JSON result files in `test/out/` (not committed).\n" % (device, time.strftime("%Y-%m-%d")))
     lines.append("**%d checks, %d failed.** Each row lists the checks that ran for a scenario. Every check is a real "
