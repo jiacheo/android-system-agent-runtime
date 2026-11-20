@@ -19,8 +19,8 @@ to run an Agent?"), a compatible app gets:
 > phone, but nobody has done that yet. No warranty: do not put this on a phone you rely on.
 
 Everything here was built and accepted on the Android emulator (37.2). Built into system images made from the AOSP
-Android 14, 15, 16 and 17 arm64 `default` emulator images, one build passed the full acceptance suite, 175 checks
-across 32 scenarios, on each, from a factory reset; there the runtime is part of the system image: it survives a
+Android 14, 15, 16 and 17 arm64 `default` emulator images, one build passed the full acceptance suite, 194 checks
+across 33 scenarios, on each, from a factory reset; there the runtime is part of the system image: it survives a
 factory reset, the device stays SELinux-enforcing, and no developer overlay is involved. The same build installed
 as a Magisk module on a rooted Android 14 emulator passed the suite too. Where it fits and what was tested is in
 [Compatibility](#compatibility); the runs and their limits are in [ACCEPTANCE.md](ACCEPTANCE.md). Requirement IDs
@@ -103,6 +103,53 @@ The source tree:
 - **Hosted, continuous execution (FR-RUN-*).** Work runs as children of `sard` in its own cgroup, never in an app's process or cgroup, so the app freezer, recents dismiss and process death don't touch it. `sard` holds a wake lock while any hosted work is live. Force stop (`ACTION_PACKAGE_RESTARTED`) is an intentional stop with no automatic restart. Emergency low battery and overheating pause visibly and resume when the condition clears.
 - **Recovery (FR-REC-*).** Volumes mount only after the user unlocks (CE storage). After a restart, live processes and pages are marked interrupted. Tasks registered with `recovery: rearm` start once more with the same key and `SAR_TASK_RESUMED=1`. Nothing else is replayed. Create, task start (by key) and GUI start are idempotent. Task logs are bounded ring files (2 MB plus rotation, with a dropped-bytes count).
 - **Graphical session (FR-GUI-*).** Each environment runs one Xvfb and one Chromium as its GUI user. Contract operations cover windows, PNG frames, click, drag, scroll, keys and text (CJK through per-character keycode mapping), plus open URL and stop. Display crash and browser crash are distinct states. Takeover is exclusive, and the person's input is never logged.
+- **Hardened against a hostile Agent, page or app (runtime 1.3.0).** `sard` runs as root and takes requests from
+  any app and from the Agents themselves, so it treats what they send as hostile:
+  - *Words never become commands.* Key names in `gui.input` are checked one by one (letters, digits, `_`, joined
+    by `+`; nothing that is an `xdotool` command), its numbers are held to their ranges (a point on the screen,
+    button 1–9, at most 20 clicks), and an address for `gui.start` / `gui.open` must be `http(s)`, `data:`,
+    `about:blank` or a file under `/home/agent`: a browser switch such as `--remote-debugging-port`, or a
+    `chrome://` or `javascript:` address, is refused, and the address is passed after `--`. Typed text reaches the
+    tools on standard input, never in a command line that `ps` or a bug report would show.
+  - *The browser shows the Agent's files, not its own.* The browser runs as its own user, whose profile (cookies)
+    and X authority the Agent's user cannot read. Two rules keep the Agent from reading them through the browser:
+    the graphical view mounts the Agent's home `nosymfollow`, so a link the Agent makes there leads the browser
+    nowhere, and a browser policy written by `sard` refuses every `file://` address outside `/home/agent`,
+    typed into the address bar included. (The Agent still drives the browser, see Deviations.)
+  - *Takeover is private.* While the person is in control the Agent cannot type, click, open pages, take
+    screenshots, list windows or stop the session (`user-controlled`). Typing the Agent began earlier stops within
+    a step (about a second of typing) and taking control waits for that step, so none of it lands in what the
+    person does next.
+  - *Root never follows an Agent's links.* Directories `sard` prepares inside a volume are opened without following
+    links and changed through the descriptor, so a link planted in place of `Downloads` cannot redirect a `chown`.
+  - *Set-user-ID programs do not work in an environment*, with one exception: both views mount the base `nosuid`,
+    and the graphical view binds the browser's sandbox helper, alone, without it.
+  - *The base image comes only from the system:* the `sar_base` partition, an image in the system image, or the
+    root-only file in `/data/sar`. A USB stick or SD card labelled `sarbase` is not looked at (only the emulator's
+    virtual disks are).
+  - *No side doors in the network.* Environments are IPv4 only: IPv6 is off at both ends of every link and dropped
+    on those interfaces. The phone cannot send into an environment (`OUTPUT` drop), so another app cannot reach an
+    Agent by its 10.88 address. Every 15 s `sard` checks that forwarding is on, that its chains still hold their
+    rules, and that the jump into each is the first rule of its built-in chain (one found lower is moved back up
+    without a moment in which it is missing). Route changes add the new rules before removing old ones.
+  - *An exposed port is for the Agent.* Connections from the browser's user to a port the app exposes are refused
+    (a page the Agent visits cannot talk to the app's service) unless the app passes `browser: true`.
+  - *System dialogs cannot be sprung on the person.* The consent prompt and the delete confirmation an app can
+    ask for are shown only for the app in front (the top app; a merely visible one, such as an overlay or a
+    picture-in-picture window, is not enough, and with the screen off no app is in front):
+    `not-in-foreground` otherwise. One dialog per app at a time; asking again for the same Agent re-shows its
+    dialog at most every 5 s and never stacks another. After the person refuses an app twice in a row, counted
+    across all its Agent names and both kinds of dialog, the next one waits (30 s, doubling to an hour). An
+    answer that arrives for an Agent that is no longer waiting for one is ignored.
+  - *Requests are bounded.* An app with no allowed Agent gets 16 connections and 64 KiB request lines; allowed
+    apps and environments 256 connections and 8 MiB lines (use `stream` for larger input), with a memory budget
+    per caller. A line must finish within 60 s. 32 Agent names per app, 16 live sessions per environment.
+  - *Revoke is final.* Bring-up re-checks the Allow under the same lock that stops an environment, nothing starts
+    while it is being stopped, and a process that slipped in is swept. A process the Agent left in the background
+    (`nohup`, `setsid`) counts as running work: it shows, holds the wake lock, and ends with Force stop.
+  - *Environment UIDs are checked.* `persist.sar.uid_base` must be 5000–9490, and an environment whose UIDs
+    another process on the device already uses is refused.
+  The acceptance scenario A-SEC plays these attacks; `sard/safe_test.go` covers the checks themselves.
 - **Revoke, delete, uninstall (FR-REV-*, FR-UNIN-*).** Revoke flips authorization first (immediate refusal), then kills the environment's cgroup within a 5 s bound and keeps files. Delete needs a separate system confirmation. Uninstall stops work and withdraws the Allow. The data stays visible as belonging to an uninstalled app, and the same verified app is offered a restore inside its next consent prompt.
 
 ## System UI
@@ -141,8 +188,8 @@ SAR is part of the operating system. It goes on a device in one of two ways:
 
 Neither works on a retail phone with a locked bootloader.
 
-**Tested, built into the system image.** One build (runtime 1.2.0) passed the full acceptance suite (175 checks
-across 32 scenarios, including the VPN scenario) on each of these, from a factory reset, SELinux enforcing
+**Tested, built into the system image.** One build (runtime 1.3.0) passed the full acceptance suite (194 checks
+across 33 scenarios, including the VPN scenario and the attack scenario A-SEC) on each of these, from a factory reset, SELinux enforcing
 ([ACCEPTANCE.md](ACCEPTANCE.md), "Results by Android version"):
 
 | Android | Stock AOSP emulator image | Kernel | Memory cgroup | Notes |
@@ -155,7 +202,8 @@ across 32 scenarios, including the VPN scenario) on each of these, from a factor
 All four: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-base.img`.
 
 **What the runtime adapts to by itself.**
-- **Environment UIDs** come from Android's OEM-reserved system AID block (default 5000+2n, `persist.sar.uid_base`).
+- **Environment UIDs** come from Android's OEM-reserved system AID block (default 5000+2n, `persist.sar.uid_base`,
+  5000–9490; a slot whose UIDs something else on the device runs as is skipped).
   netd's eBPF firewall lets system UIDs through its allow-list chains, including the `BACKGROUND` chain Android 15
   turned on; app-range UIDs that ActivityManager never tracks would lose their network. Workspaces created by runtime
   1.0 (70000+2n) are re-owned once on mount.
@@ -167,9 +215,10 @@ All four: arm64, AOSP `default` userdebug images, emulator 37.2, the same `sar-b
   into the files a release already ships (16, 17).
 
 **Tested, as a root module** ([ROOT-INSTALL.md](ROOT-INSTALL.md)): the same build installed with Magisk on a
-rooted Android 14 emulator (Magisk 26.4, SELinux enforcing) passes the acceptance suite, including a module update and
-a reboot and a second Android user; the details, and one request stall seen once and not reproduced, are under
-"What was tested" in ROOT-INSTALL.md and in [ACCEPTANCE.md](ACCEPTANCE.md). Real phones, KernelSU, APatch, newer
+rooted Android 14 emulator (Magisk 26.4, SELinux enforcing) passes the acceptance suite (190 checks in the full
+run, the other 4 in a re-run), including a module update and a reboot and a second Android user; the details, and
+a request stall seen twice and not explained, are under "What was tested" in ROOT-INSTALL.md and in
+[ACCEPTANCE.md](ACCEPTANCE.md). Real phones, KernelSU, APatch, newer
 Magisk and rooted Android 15–17 are untested.
 
 **Should fit, not tested.**
@@ -197,7 +246,9 @@ Magisk and rooted Android 15–17 are untested.
   freezer and `cgroup.kill` (kernel 5.14+).
 
 **Recommended kernel options.** PID and user namespaces (`aosp/kernel/sar.config`) strengthen isolation and enable
-Chromium's namespace sandbox. None of the four GKI emulator kernels has them; `sard` uses them when present.
+Chromium's namespace sandbox. None of the four GKI emulator kernels has them. With user namespaces in the kernel
+Chromium uses its namespace sandbox by itself; the runtime does not yet put environments in PID or user namespaces
+of their own, so that part needs code as well as a kernel.
 
 **Resources.** About 2.7 GB for the base partition (as a root module, a 2 GB image file in `/data/sar`); per environment, by default an 8 GB volume (allocated as used),
 a 3 GB memory ceiling and 1024 processes; 8 environments per user (`persist.sar.*`).
@@ -281,20 +332,21 @@ declares `<uses-permission android:name="org.sar.permission.USE_AGENT_RUNTIME"/>
 | Operation | Notes |
 |---|---|
 | `hello` | presence, contract version, device support, GUI and browser availability, whether the caller is compatible (FR-DEV-01) |
-| `register`, `consent.request {waitMs}` | system-issued identity; system prompt if undecided |
+| `register`, `consent.request {waitMs}` | system-issued identity; system prompt if undecided. Ask while the app is in front (`not-in-foreground` otherwise). After the person has refused the app's dialogs twice in a row the answer carries `retryAfterMs` and no prompt is shown, whichever Agent name asks |
 | `status` | lifecycle state (`consent-pending`, `denied`, `ready`, `running`, `paused`, `user-controlled`, `resource-limited`, `interrupted`, `unavailable`, `revoked`, `uninstalled`), tasks, sessions, GUI |
 | `env.create` | create or return the environment (`created` tells which) |
 | `exec {cmd\|argv, cwd, env, stdin, stream, timeoutMs}` | exit, stdout, stderr, truncation; `stream` sends stdin raw after the OK line |
 | `task.start {name, argv, recovery: none\|rearm, key}`, `task.list`, `task.logs`, `task.cancel` | hosted tasks; same key → same in-flight task |
-| `session.open/write/read/resize/close` | PTY sessions; reattach by name; `read {since}` reports dropped bytes |
-| `gui.start/status/windows/capture/input/open/stop` | graphical session; `input.action` = move, click, drag, scroll, key, type |
+| `session.open/write/read/resize/close` | PTY sessions (at most 16 live per environment); reattach by name; `read {since}` reports dropped bytes |
+| `gui.start/status/windows/capture/input/open/stop` | graphical session; `input.action` = move, click, drag, scroll, key, type. `url` is `http(s)://…` (a bare `host[:port]/path` means http), `data:…`, `about:blank`, or a file under `/home/agent`. `keys` are key names joined by `+`, separated by spaces (`ctrl+l`, `Return`). `x`, `y` are points on the screen, `button` 1–9, `count` 1–20, `dy`/`dx` scroll steps. During takeover everything but `gui.status` answers `user-controlled`, including a `type` that was under way |
 | `connect {port}` | byte stream to 127.0.0.1:port inside the caller's own environment |
-| `expose {port}` / `accept` | the app serves a port inside its own environment (for example a phone-control server) |
-| `delete` | asks the person for confirmation through the system UI |
+| `expose {port, browser}` / `accept` | the app serves a port inside its own environment (for example a phone-control server). The Agent's processes can connect; the browser cannot unless `browser: true` |
+| `delete {waitMs}` | asks the person for confirmation through the system UI, under the rules of the consent prompt (app in front, one dialog per app, `retryAfterMs` after refusals) |
 
 Errors: `denied`, `paused`, `user-controlled`, `resource-limited`, `unavailable`, `interrupted`,
-`display-session-crashed`, `browser-crashed`, `unsupported`, `incompatible`, plus `not-found`, `bad-request` and
-`failed`. A command that ran and exited non-zero is a successful exec with a non-zero `exit`.
+`display-session-crashed`, `browser-crashed`, `unsupported`, `incompatible`, `not-in-foreground`, plus `not-found`,
+`bad-request` and `failed`. A request line is at most 8 MiB (64 KiB before the person has allowed one of the app's
+Agents); larger input goes through `exec` with `stream`. A command that ran and exited non-zero is a successful exec with a non-zero `exit`.
 
 Inside an environment, `sar --help` lists the CLI (`sar gui capture --out f.png`, `sar gui click X Y`, `sar task start ...`).
 
@@ -320,7 +372,7 @@ demo (12 steps on a factory-fresh device, rendered with `make_video.py`).
 - **Custom image from the stock build, not compiled from source.** `make-system-image.py` writes the runtime into the stock AOSP image's partitions; nothing in AOSP was recompiled (AOSP needs a Linux x86_64 build host). The Soong and product files in `Android.bp` and `aosp/` describe the source-tree build and are untested. The base partition rides on the emulator's cache disk.
 - **SELinux.** The device stays enforcing; the new `sard` domain is permissive (in the system image and in the root module's `sepolicy.rule`), and processes inside environments run in it. A shipping build needs an enforcing rule set and a separate environment domain.
 - **Root module.** The root framework (Magisk, KernelSU, APatch) and whoever holds the module signing key are trusted parties: they can change the runtime. The system UI is a privileged app rather than the system UID, so it has `INTERACT_ACROSS_USERS` (from its privileged-permission allowlist) but not the signature-only `INTERACT_ACROSS_USERS_FULL`: it identifies apps in other Android users, but a consent prompt for an app in another user opens in the user in front (untested). The base image is a file in `/data/sar` rather than a verified partition. A system update (OTA) usually removes root and with it the runtime until the phone is re-rooted; workspaces stay.
-- **Kernel.** The stock GKI kernels of all four tested images (6.1.23, 6.6.30, 6.6.66, 6.12.81) have no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both for devices.
+- **Kernel.** The stock GKI kernels of all four tested images (6.1.23, 6.6.30, 6.6.66, 6.12.81) have no PID or user namespaces. Isolation therefore rests on per-environment UIDs, mount and network namespaces and `hidepid` (the Android app-sandbox model), and Chromium runs its setuid sandbox without a PID namespace (seccomp-bpf layer intact). `aosp/kernel/sar.config` enables both in a device kernel; the runtime itself does not yet create them for environments.
 - **Network parity is routing and DNS only.** An Agent's traffic is forwarded, not sent by the app, so it is not
   counted in the app's data usage, and Data Saver, metered-network and per-app background network restrictions do
   not apply to it. Android's Private DNS setting is not applied inside environments. Environments are IPv4 only
@@ -330,8 +382,36 @@ demo (12 steps on a factory-fresh device, rendered with `make_video.py`).
   Doze, standby or background network restrictions to them; the runtime's own power policy (thermal and emergency
   battery pauses, a wake lock only while hosted work runs) is what limits them. They hold no binder or framework
   access, so the "system" status matters only to netd. A device whose vendor AIDs use 5000–5999 must move the block
-  (`persist.sar.uid_base`).
+  (`persist.sar.uid_base`, 5000–9490). The runtime refuses an environment whose UIDs another process already
+  uses, but it cannot see a UID that is reserved and idle: the integrator must pick a free block.
 - **Root is a system caller.** UID 0 may use system operations (maintenance, acceptance tooling). Root already controls the device.
+- **The browser shares the Agent's loopback.** The graphical session is in the environment's network namespace so
+  that the browser can open what the Agent serves on 127.0.0.1. A web page the Agent visits can therefore try to
+  reach the Agent's own local services (a form post, a WebSocket, DNS rebinding): those must authenticate, as on a
+  desktop. Ports the app exposes are closed to the browser (see "How it works").
+- **The Agent drives the browser.** It can read whatever the browser can show, including the session a person
+  signed into during takeover (not what they typed, and not the screen while they were in control). The browser's
+  own tools show it too (the developer tools list a site's cookies). Keeping the browser's files out of the
+  Agent's reach (no links followed, no `file://` outside its home) stops the Agent copying the profile wholesale;
+  it does not change this: a person who signs in hands that session to the Agent. The link rule needs Linux 5.10
+  (`nosymfollow`); on an older kernel `sard` logs that the browser can follow the Agent's links.
+- **Who is "in front".** `sard` reads this from the kernel's view of processes (the top-app cpuset), not from the
+  window manager: an input method bound to the top app counts as in front, the second app of a split screen does
+  not. On a kernel without that cpuset the test is `oom_score_adj` 0, which an app also has for the moment it
+  runs a broadcast receiver, and keeps when the screen goes off over it.
+- **No system-call filter, real `/sys`.** Processes in an environment run without a seccomp filter and see the
+  device's `sysfs` read-only; the kernel's attack surface there is larger than an app's. Together with the
+  permissive domain this is the main gap to a shipping build.
+- **Power policy is a first cut.** A wake lock is held for as long as hosted work is live (a long-running server
+  task keeps the phone awake), the overheating check reads every thermal zone against one fixed threshold, there
+  are no CPU, I/O or process-count limits per environment beyond the memory ceiling and `RLIMIT_NPROC`, and
+  environment processes run at `oom_score_adj` 200. Not tuned on phone hardware.
+- **Secondary Android users.** The daemon accepts the system UI of the primary user only; package events and the
+  delete confirmation are not handled per user. Isolation between users is tested, managing Agents from a
+  secondary user is not supported.
+- **Storage.** Volumes are sparse ext4 images on `/data`: deleted files are not trimmed back, volumes are not
+  checked with `e2fsck` before mounting, and they are not unmounted at shutdown (the data is synced).
+- **Browser updates.** Chromium ships in the read-only base image; updating it means a new base image.
 - **App-side forwarders.** If an app forwards an environment port to a loopback port in its own process (SkyBot does), other apps on the phone can reach that port; the service behind it must authenticate. Environments themselves are not reachable.
 - **Not measured: the 24-hour runs (A-24H).** Continuity was measured for minutes (screen off, Doze forced, on battery and plugged in). The 24-hour targets stay open until the support matrix is frozen (OD-02).
 - **Thermal and emergency battery pauses** are implemented in code but were not driven by the acceptance suite.

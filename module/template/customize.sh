@@ -33,6 +33,12 @@ if [ ! -f /data/sar/sar-base.img ] && [ -f /data/local/tmp/sar-base.img ]; then
   ui_print "- moving the base image into /data/sar"
   mv /data/local/tmp/sar-base.img /data/sar/sar-base.img || fail "could not move /data/local/tmp/sar-base.img"
 fi
+# The base holds programs every Agent runs and the browser's set-user-ID sandbox helper. It arrives owned by adb's
+# shell user (pushed to /data/local/tmp); from here on only root may touch it.
+if [ -f /data/sar/sar-base.img ] && [ ! -L /data/sar/sar-base.img ]; then
+  chown 0:0 /data/sar/sar-base.img && chmod 0600 /data/sar/sar-base.img || fail "could not protect /data/sar/sar-base.img"
+fi
+chown 0:0 /data/sar && chmod 0711 /data/sar
 if [ -f /data/sar/sar-base.img ]; then
   ui_print "- base image: /data/sar/sar-base.img ($(($(stat -c %s /data/sar/sar-base.img) / 1048576)) MB)"
 else

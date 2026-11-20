@@ -2,6 +2,7 @@
 # Runs inside the Debian chroot on the build emulator (as root). Installs the base packages and prepares the
 # fixed layout every Agent environment sees. Called by build-base.sh.
 set -euo pipefail
+umask 022 # the build shell may run with umask 0: nothing in the base is left writable by everyone
 export DEBIAN_FRONTEND=noninteractive
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cat > /etc/apt/sources.list.d/debian.sources <<'SRC'
@@ -34,7 +35,12 @@ locale-gen >/dev/null
 # Node 22 (from the official arm64 tarball, unpacked to /opt/node by build-base.sh)
 for b in node npm npx corepack; do ln -sf /opt/node/bin/$b /usr/local/bin/$b; done
 node -v
-# chromium setuid sandbox: must stay root-owned 4755 (FR-GUI-03: ordinary protections stay on)
+# No set-user-ID or set-group-ID programs in the base (su, mount, passwd, chfn, ...): nothing in an environment
+# needs them, and each is a way from an environment user to root. The runtime mounts the base nosuid as well; this
+# keeps the image itself clean.
+find / -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null || true
+# The one exception, the browser's sandbox helper: root-owned 4755 (FR-GUI-03: ordinary protections stay on). The
+# runtime lets set-user-ID take effect for this file only.
 SB=$(ls /usr/lib/chromium/chrome-sandbox 2>/dev/null || true)
 [ -n "$SB" ] && chown root:root "$SB" && chmod 4755 "$SB"
 chromium --version

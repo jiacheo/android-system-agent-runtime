@@ -7,12 +7,13 @@ package {
 }
 
 // Namespace helper: builds each environment's private filesystem view and enters it as the environment's UID.
+// Installed in /system/bin, like sard: that is where init/sard.rc, sard's own defaults (SARD_EXEC, SARD_SELF) and
+// the SELinux file contexts expect both.
 cc_binary {
     name: "sar-exec",
     srcs: ["native/sar-exec.c"],
     cflags: ["-Wall", "-Wextra", "-Werror", "-Wno-unused-result"],
     static_executable: true,
-    system_ext_specific: true,
 }
 
 // The daemon is Go (static, no cgo). AOSP has no target Go toolchain, so it is built by
@@ -25,7 +26,6 @@ cc_prebuilt_binary {
     strip: { none: true },
     check_elf_files: false,
     init_rc: ["init/sard.rc"],
-    system_ext_specific: true,
 }
 
 // System-owned consent / management / viewer / takeover UI. Platform-signed, runs as the system UID.

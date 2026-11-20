@@ -114,7 +114,7 @@
                 android:layout_weight="1"
                 android:background="@drawable/bg_field"
                 android:hint="@string/type_hint"
-                android:imeOptions="actionSend"
+                android:imeOptions="actionSend|flagNoPersonalizedLearning"
                 android:importantForAutofill="no"
                 android:inputType="text|textNoSuggestions"
                 android:minHeight="56dp"

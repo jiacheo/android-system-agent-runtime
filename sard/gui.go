@@ -38,6 +38,7 @@ type Gui struct {
 
 	anchor    *proc
 	anchorPid int
+	anchorAt  string // the anchor's start time, see Env.anchorAt
 	xvfb      *proc
 	browser   *proc
 	stopping  bool
@@ -111,14 +112,26 @@ func (e *Env) guiStart(req Req) (map[string]any, error) {
 	if d.base.Browser == "" {
 		return nil, oe("unsupported", "this system image has no browser")
 	}
+	startURL := "about:blank"
+	if s := req.str("url"); s != "" {
+		u, err := browserURL(s)
+		if err != nil {
+			return nil, err
+		}
+		startURL = u
+	}
+	if e.userControlled() {
+		return nil, errUserControlled()
+	}
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	a := e.a
 	e.mu.Lock()
 	g := e.gui
 	if g != nil && g.State == "running" && g.xvfb != nil && !g.xvfb.exited() && g.browser != nil && !g.browser.exited() {
+		snap := e.guiSnapshotLocked()
 		e.mu.Unlock()
-		return map[string]any{"gui": e.guiSnapshotLocked(), "existing": true}, nil
+		return map[string]any{"gui": snap, "existing": true}, nil
 	}
 	e.mu.Unlock()
 
@@ -141,7 +154,10 @@ func (e *Env) guiStart(req Req) (map[string]any, error) {
 			return nil, err
 		}
 		g = &Gui{SessionID: randID("g-"), State: "starting", Width: w, Height: h, Started: now(), Browser: d.base.Browser,
-			anchor: gp, anchorPid: gpid}
+			anchor: gp, anchorPid: gpid, anchorAt: procStart(gpid)}
+		if !homeNoSymFollow(gpid) {
+			logf("env %s: this kernel does not mount the browser's view of the Agent's home with nosymfollow (Linux 5.10); the browser can follow the Agent's links", a.ID)
+		}
 		e.mu.Lock()
 		e.gui = g
 		e.mu.Unlock()
@@ -149,17 +165,23 @@ func (e *Env) guiStart(req Req) (map[string]any, error) {
 		cookie := make([]byte, 16)
 		rand.Read(cookie)
 		gs := filepath.Join(mntDir(a), "gui")
+		// the GUI user owns gs: these entries are never followed (ownDir)
 		for _, sub := range []string{"config", "cache", "profile"} {
-			os.MkdirAll(filepath.Join(gs, sub), 0700)
-			os.Chown(filepath.Join(gs, sub), a.guiUID(), a.guiUID())
+			if err := ownDir(filepath.Join(gs, sub), a.guiUID(), a.guiUID(), 0700); err != nil {
+				return nil, oe("failed", "browser state: %v", err)
+			}
 		}
 		if _, eb, code, err := e.runGui(10*time.Second, nil, "/usr/bin/xauth", "-q", "-f", "/run/sar-gui/Xauthority", "add", guiDisplay, ".", hex.EncodeToString(cookie)); err != nil || code != 0 {
 			return nil, oe("display-session-crashed", "xauth: %v %s", err, eb)
 		}
 		lg, _ := openRingLog(filepath.Join(mntDir(a), "logs", "gui-display.log"), 512<<10)
+		lw := logPipe(lg)
 		xp, err := e.start(runOpts{kind: "gui", argv: []string{"/usr/bin/Xvfb", guiDisplay, "-screen", "0", fmt.Sprintf("%dx%dx24", w, h),
 			"-nolisten", "tcp", "-nolisten", "local", "-auth", "/run/sar-gui/Xauthority", "-noreset", "+extension", "XTEST"},
-			extraEnv: e.guiEnv(), stdout: logFileOf(lg), stderr: logFileOf(lg), nproc: 4096})
+			extraEnv: e.guiEnv(), stdout: lw, stderr: lw, nproc: 4096})
+		if lw != nil {
+			lw.Close() // the child has its copy
+		}
 		if err != nil {
 			return nil, oe("display-session-crashed", "%v", err)
 		}
@@ -183,7 +205,7 @@ func (e *Env) guiStart(req Req) (map[string]any, error) {
 		}
 		go e.watchDisplay(g, xp)
 	}
-	if err := e.launchBrowser(g, req.str("url")); err != nil {
+	if err := e.launchBrowser(g, startURL); err != nil {
 		return nil, err
 	}
 	e.mu.Lock()
@@ -205,14 +227,33 @@ func (e *Env) guiSnapshotLocked() *Gui {
 	return &g
 }
 
-// logFileOf turns a RingLog into a pipe writer for a child process.
-func logFileOf(l *RingLog) *os.File {
+// homeNoSymFollow tells whether the graphical view held by process pid has the Agent's home mounted nosymfollow.
+func homeNoSymFollow(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/mountinfo", pid))
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(l)
+		if len(f) > 5 && f[4] == "/home/agent" {
+			return strings.Contains(","+f[5]+",", ",nosymfollow,")
+		}
+	}
+	return false
+}
+
+// logPipe gives a child process a pipe into a RingLog. The caller closes the returned file once the child has its
+// copy; the log file is closed when the last writer (the child and whatever it started) is gone.
+func logPipe(l *RingLog) *os.File {
 	if l == nil {
 		return nil
 	}
-	r, w, _ := os.Pipe()
-	go func() { io.Copy(l, r); r.Close() }()
-	go func() { time.Sleep(2 * time.Second); w.Close() }() // the child keeps its own copy
+	r, w, err := os.Pipe()
+	if err != nil {
+		l.Close()
+		return nil
+	}
+	go func() { io.Copy(l, r); r.Close(); l.Close() }()
 	return w
 }
 
@@ -223,13 +264,16 @@ func browserArgs(w, h int) []string {
 		"--hide-crash-restore-bubble", "--lang=en-US"}
 }
 
+// launchBrowser starts Chromium on url, which the caller has passed through browserURL. The address follows "--",
+// after which Chromium reads no more switches.
 func (e *Env) launchBrowser(g *Gui, url string) error {
-	if url == "" {
-		url = "about:blank"
-	}
 	lg, _ := openRingLog(filepath.Join(mntDir(e.a), "logs", "gui-browser.log"), 1<<20)
-	args := append(browserArgs(g.Width, g.Height), url)
-	bp, err := e.start(runOpts{kind: "gui", argv: args, extraEnv: e.guiEnv(), stdout: logFileOf(lg), stderr: logFileOf(lg), nproc: 4096})
+	args := append(browserArgs(g.Width, g.Height), "--", url)
+	lw := logPipe(lg)
+	bp, err := e.start(runOpts{kind: "gui", argv: args, extraEnv: e.guiEnv(), stdout: lw, stderr: lw, nproc: 4096})
+	if lw != nil {
+		lw.Close() // the child has its copy
+	}
 	if err != nil {
 		return oe("browser-crashed", "%v", err)
 	}
@@ -318,9 +362,25 @@ func (e *Env) guiLive() (*Gui, error) {
 	return g, nil
 }
 
+// userControlled: the person has taken control of the graphical session. Until hand-back the Agent neither acts on
+// it nor looks at it: what the person types and sees then (a password, a one-time code) is theirs.
+func (e *Env) userControlled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.gui != nil && e.gui.State != "stopped" && e.gui.Takeover
+}
+
+func errUserControlled() error {
+	return oe("user-controlled", "the user has taken control; wait for hand-back")
+}
+
+// guiWindows lists the windows (with their titles) for the Agent; refused while the person is in control.
 func (e *Env) guiWindows() (map[string]any, error) {
 	if _, err := e.guiLive(); err != nil {
 		return nil, err
+	}
+	if e.userControlled() {
+		return nil, errUserControlled()
 	}
 	script := `for w in $(xdotool search --onlyvisible --name '.*' 2>/dev/null); do
   eval "$(xdotool getwindowgeometry --shell "$w" 2>/dev/null)"
@@ -331,7 +391,7 @@ xdotool getactivewindow 2>/dev/null || true`
 	if err != nil {
 		return nil, err
 	}
-	var wins []any
+	wins := []any{} // an empty list, not null, when no window is up yet
 	active := ""
 	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		f := strings.SplitN(l, "\t", 6)
@@ -388,7 +448,12 @@ func (e *Env) captureBytes(window string, maxSide int) ([]byte, error) {
 	return out, nil
 }
 
+// guiCapture is the Agent's screenshot; refused while the person is in control (the system viewer, which shows the
+// person their own session, uses captureBytes directly).
 func (e *Env) guiCapture(req Req) (map[string]any, error) {
+	if e.userControlled() {
+		return nil, errUserControlled()
+	}
 	b, err := e.captureBytes(req.str("window"), int(req.num("maxSide", 0)))
 	if err != nil {
 		return nil, err
@@ -415,19 +480,32 @@ func (e *Env) guiInput(req Req, principal string) (map[string]any, error) {
 		return nil, oe("bad-request", "take control first")
 	}
 	action := req.str("action")
+	// Every number below becomes an xdotool argument: each is held to its range first (a negative one would be
+	// read as an option, a huge repeat count would keep the pointer busy for as long as the request may run).
 	xi := func(k string) string { return strconv.Itoa(int(req.num(k, 0))) }
 	inRange := func(x, y float64) bool { return x >= 0 && y >= 0 && x < float64(g.Width) && y < float64(g.Height) }
-	button := strconv.Itoa(int(req.num("button", 1)))
+	bn := req.num("button", 1)
+	if !(bn >= 1 && bn <= 9) {
+		return nil, oe("bad-request", "button must be 1 to 9")
+	}
+	button := strconv.Itoa(int(bn))
 	var args []string
 	switch action {
 	case "move":
+		if !inRange(req.num("x", -1), req.num("y", -1)) {
+			return nil, oe("bad-request", "point outside the screen")
+		}
 		args = []string{"mousemove", "--sync", xi("x"), xi("y")}
 	case "click":
 		if !inRange(req.num("x", -1), req.num("y", -1)) {
 			return nil, oe("bad-request", "point outside the screen")
 		}
+		cn := req.num("count", 1)
+		if !(cn >= 1 && cn <= 20) {
+			return nil, oe("bad-request", "count must be 1 to 20")
+		}
 		args = []string{"mousemove", "--sync", xi("x"), xi("y"), "click"}
-		if n := int(req.num("count", 1)); n > 1 {
+		if n := int(cn); n > 1 {
 			args = append(args, "--repeat", strconv.Itoa(n), "--delay", "80")
 		}
 		args = append(args, button)
@@ -443,9 +521,15 @@ func (e *Env) guiInput(req Req, principal string) (map[string]any, error) {
 		}
 		args = append(args, "mouseup", button)
 	case "scroll":
-		dy := int(req.num("dy", 0))
-		dx := int(req.num("dx", 0))
-		if req["x"] != nil {
+		fy, fx := req.num("dy", 0), req.num("dx", 0)
+		if !(fy >= -1000 && fy <= 1000 && fx >= -1000 && fx <= 1000) {
+			return nil, oe("bad-request", "dy and dx must be -1000 to 1000")
+		}
+		dy, dx := int(fy), int(fx)
+		if req["x"] != nil || req["y"] != nil {
+			if !inRange(req.num("x", -1), req.num("y", -1)) {
+				return nil, oe("bad-request", "point outside the screen")
+			}
 			args = []string{"mousemove", "--sync", xi("x"), xi("y")}
 		}
 		add := func(n int, pos, neg string) {
@@ -466,11 +550,11 @@ func (e *Env) guiInput(req Req, principal string) (map[string]any, error) {
 			return nil, oe("bad-request", "dy or dx required")
 		}
 	case "key":
-		keys := req.str("keys")
-		if keys == "" || strings.HasPrefix(keys, "-") {
-			return nil, oe("bad-request", "keys required, for example ctrl+l or Return")
+		keys, err := keyArgs(req.str("keys"))
+		if err != nil {
+			return nil, err
 		}
-		args = append([]string{"key", "--clearmodifiers"}, strings.Fields(keys)...)
+		args = append([]string{"key", "--clearmodifiers"}, keys...)
 	case "type":
 		text := req.str("text")
 		if text == "" {
@@ -479,12 +563,17 @@ func (e *Env) guiInput(req Req, principal string) (map[string]any, error) {
 		if len(text) > 20000 {
 			return nil, oe("bad-request", "text too long")
 		}
-		if err := e.typeText(text); err != nil {
+		if err := e.typeText(text, principal); err != nil {
 			return nil, err
 		}
 		return map[string]any{"action": action, "done": true}, nil
 	default:
 		return nil, oe("bad-request", "action must be move, click, drag, scroll, key or type")
+	}
+	e.inMu.Lock()
+	defer e.inMu.Unlock()
+	if principal == "agent" && e.userControlled() {
+		return nil, errUserControlled() // the person took control while this request waited its turn
 	}
 	_, eb, code, err := e.runGui(60*time.Second, nil, append([]string{"/usr/bin/xdotool"}, args...)...)
 	if err != nil {
@@ -502,14 +591,29 @@ func (e *Env) guiInput(req Req, principal string) (map[string]any, error) {
 // read a key press before that remap settles and drop or repeat characters. Instead every distinct character of a
 // chunk gets its own free keycode (xmodmap), the mapping settles once, the characters are sent by keysym, and the
 // keycodes are freed again.
-func (e *Env) typeText(text string) error {
-	x := func(argv ...string) error {
-		_, eb, code, err := e.runGui(60*time.Second, nil, argv...)
+//
+// The text is sent in steps of at most typeStep characters, each under inMu, and before each step of the Agent's
+// typing the takeover is checked again: when the person takes control, typing the Agent began earlier stops within
+// a step instead of running on into whatever the person focuses next (a password field).
+func (e *Env) typeText(text, principal string) error {
+	step := func(f func() error) error {
+		e.inMu.Lock()
+		defer e.inMu.Unlock()
+		if principal == "agent" && e.userControlled() {
+			return errUserControlled()
+		}
+		return f()
+	}
+	// The text goes to the tools on standard input, never as arguments: a process's arguments can be read by
+	// others on the device (ps, a bug report), and what is typed may be the person's password during takeover.
+	// For the same reason a tool's error output, which may echo its input, is not reported.
+	xin := func(stdin string, argv ...string) error {
+		_, _, code, err := e.runGui(60*time.Second, []byte(stdin), argv...)
 		if err != nil {
 			return err
 		}
 		if code != 0 {
-			return oe("failed", "input failed: %s", strings.TrimSpace(string(eb)))
+			return oe("failed", "input failed (%s exited %d)", filepath.Base(argv[0]), code)
 		}
 		return nil
 	}
@@ -521,10 +625,13 @@ func (e *Env) typeText(text string) error {
 	for i := 0; i < len(runes); {
 		if runes[i] < 128 {
 			j := i
-			for j < len(runes) && runes[j] < 128 {
+			for j < len(runes) && runes[j] < 128 && j-i < typeStep {
 				j++
 			}
-			if err := x("/usr/bin/xdotool", "type", "--delay", "12", "--", string(runes[i:j])); err != nil {
+			part := string(runes[i:j])
+			if err := step(func() error {
+				return xin(part, "/usr/bin/xdotool", "type", "--delay", "12", "--file", "-")
+			}); err != nil {
 				return err
 			}
 			i = j
@@ -533,7 +640,7 @@ func (e *Env) typeText(text string) error {
 		// a chunk of non-ASCII characters using at most len(free) distinct keycodes
 		code := map[rune]string{}
 		j := i
-		for j < len(runes) && runes[j] >= 128 {
+		for j < len(runes) && runes[j] >= 128 && j-i < typeStep {
 			if _, ok := code[runes[j]]; !ok {
 				if len(code) == len(free) {
 					break
@@ -542,23 +649,27 @@ func (e *Env) typeText(text string) error {
 			}
 			j++
 		}
-		mapArgs, unmapArgs := []string{"/usr/bin/xmodmap"}, []string{"/usr/bin/xmodmap"}
+		var mapping, unmapping, keys strings.Builder
 		for r, kc := range code {
-			mapArgs = append(mapArgs, "-e", fmt.Sprintf("keycode %s = U%04X", kc, r))
-			unmapArgs = append(unmapArgs, "-e", fmt.Sprintf("keycode %s =", kc))
+			fmt.Fprintf(&mapping, "keycode %s = U%04X\n", kc, r)
+			fmt.Fprintf(&unmapping, "keycode %s =\n", kc)
 		}
-		if err := x(mapArgs...); err != nil {
-			return err
-		}
-		time.Sleep(150 * time.Millisecond)
-		keys := []string{"/usr/bin/xdotool", "key", "--delay", "25"}
+		keys.WriteString("key --delay 25")
 		for _, r := range runes[i:j] {
-			keys = append(keys, fmt.Sprintf("U%04X", r))
+			fmt.Fprintf(&keys, " U%04X", r)
 		}
-		err := x(keys...)
-		time.Sleep(100 * time.Millisecond)
-		x(unmapArgs...)
-		if err != nil {
+		keys.WriteString("\n")
+		// one step: map, type, unmap (the keycodes are never left mapped when a step is refused)
+		if err := step(func() error {
+			if err := xin(mapping.String(), "/usr/bin/xmodmap", "-"); err != nil {
+				return err
+			}
+			time.Sleep(150 * time.Millisecond)
+			err := xin(keys.String(), "/usr/bin/xdotool", "-") // a script on standard input
+			time.Sleep(100 * time.Millisecond)
+			xin(unmapping.String(), "/usr/bin/xmodmap", "-")
+			return err
+		}); err != nil {
 			return err
 		}
 		i = j
@@ -614,9 +725,14 @@ func (e *Env) guiOpen(req Req) (map[string]any, error) {
 	if takeover {
 		return nil, oe("user-controlled", "the user has taken control; wait for hand-back")
 	}
-	url := req.str("url")
-	if url == "" || strings.HasPrefix(url, "-") {
-		return nil, oe("bad-request", "url required")
+	url, err := browserURL(req.str("url"))
+	if err != nil {
+		return nil, err
+	}
+	e.inMu.Lock()
+	defer e.inMu.Unlock()
+	if e.userControlled() {
+		return nil, errUserControlled()
 	}
 	if g.State == "browser-crashed" || g.browser == nil || g.browser.exited() {
 		if err := e.launchBrowser(g, url); err != nil {
@@ -627,7 +743,7 @@ func (e *Env) guiOpen(req Req) (map[string]any, error) {
 		e.mu.Unlock()
 		return map[string]any{"opened": url, "browserRestarted": true}, nil
 	}
-	_, eb, code, err := e.runGui(20*time.Second, nil, append(browserArgs(g.Width, g.Height), url)...)
+	_, eb, code, err := e.runGui(20*time.Second, nil, append(browserArgs(g.Width, g.Height), "--", url)...)
 	if err != nil {
 		return nil, err
 	}
@@ -656,6 +772,7 @@ func (e *Env) guiStop(reason string) (map[string]any, error) {
 			}
 		}
 	}
+	e.killUID(e.a.guiUID()) // helpers the browser left behind
 	if g.anchor != nil {
 		syscall.Kill(g.anchor.pid, syscall.SIGKILL)
 	}
@@ -672,10 +789,21 @@ func (e *Env) guiStop(reason string) (map[string]any, error) {
 
 func (e *Env) setTakeover(on bool) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.gui == nil || e.gui.State == "stopped" {
+		e.mu.Unlock()
 		return oe("unavailable", "no graphical session")
 	}
 	e.gui.Takeover = on
+	e.mu.Unlock()
+	if on {
+		// Input the Agent already had under way ends before the person is told they are in control. Every input
+		// action, and every step of typing, checks the takeover under inMu: once this lock has been held, none of
+		// the Agent's is running and none will start.
+		e.inMu.Lock()
+		e.inMu.Unlock()
+	}
 	return nil
 }
+
+// typeStep is how many characters one step of typing sends (about a second of typing).
+const typeStep = 64

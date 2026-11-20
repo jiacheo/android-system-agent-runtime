@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 /**
  * Test driver. adb shell am start -n PKG/org.sar.probe.Probe --es rid ID --es b64 BASE64(JSON) [--es mode MODE]
  *   mode=raw (default): send the JSON request as-is through the SDK and log the reply.
+ *   mode=bg:            the same, sent four seconds after this app has left the screen.
  *   mode=connect:       JSON {"agent":..,"port":..,"send":..}: open a contract stream and log what comes back.
  *   mode=expose:        JSON {"agent":..,"port":..,"reply":..}: serve "reply" on that port inside the environment.
  *   mode=crash:         kill this process (an app crash, not Force stop).
@@ -47,7 +48,11 @@ public class Probe extends Activity {
         if (rid == null || b64 == null) return;
         String json = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
         new Thread(() -> run(rid, mode == null ? "raw" : mode, json)).start();
-        moveTaskToBack(true);
+        // Requests continue after the app has left the screen. The exceptions are the two that put a system dialog
+        // on screen (asking for consent, asking to delete): the runtime shows those only for an app the person is
+        // looking at, so the probe stays in front until the answer.
+        boolean dialog = json.contains("\"consent.request\"") || json.contains("\"op\": \"delete\"");
+        if (!dialog || "bg".equals(mode)) moveTaskToBack(true);
     }
 
     private void run(String rid, String mode, String json) {
@@ -79,7 +84,10 @@ public class Probe extends Activity {
                     break;
                 }
                 default: {
+                    if ("bg".equals(mode)) Thread.sleep(4000);
                     JSONObject res = AgentRuntime.rawRequest(req);
+                    String op = req.optString("op");
+                    if ("consent.request".equals(op) || "delete".equals(op)) runOnUiThread(() -> moveTaskToBack(true));
                     if (res.has("pngB64")) {
                         // frames are too large for logcat: report a digest the test can compare
                         byte[] png = Base64.decode(res.getString("pngB64"), Base64.DEFAULT);

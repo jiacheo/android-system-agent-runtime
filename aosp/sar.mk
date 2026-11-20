@@ -19,10 +19,12 @@ BOARD_SUPER_PARTITION_GROUPS += sar_group
 BOARD_SAR_GROUP_PARTITION_LIST := sar_base
 BOARD_SAR_GROUP_SIZE := 2700000000
 # The flashing step for sar_base is device specific (an extra image in the update package); sard mounts
-# /dev/block/by-name/sar_base read-only by label at boot, so no fstab entry is needed.
+# /dev/block/by-name/sar_base or /dev/block/mapper/sar_base (a logical partition, as declared here) read-only by
+# label at boot, so no fstab entry is needed.
 
 # Kernel: PID and user namespaces strengthen isolation (process listing, signals) and enable the browser's
-# namespace sandbox. The stock GKI emulator kernel lacks both; sard uses them automatically when present.
+# namespace sandbox. The stock GKI emulator kernel lacks both. The runtime does not create PID or user namespaces
+# for environments yet; with user namespaces in the kernel, Chromium uses its own namespace sandbox.
 # See kernel/sar.config.
 
 # Defaults (persist.* so OEMs and the support matrix can tune them without a rebuild)

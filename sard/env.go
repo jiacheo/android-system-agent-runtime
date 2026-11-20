@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -24,9 +25,12 @@ import (
 type Env struct {
 	a        *Agent
 	opMu     sync.Mutex // serializes bring-up / teardown
+	inMu     sync.Mutex // one input action, or one step of typing, in the graphical session at a time
 	mu       sync.Mutex
 	anchor   *proc
+	anchorAt string // the anchor's start time (/proc/<pid>/stat), which tells it from a later process with its PID
 	up       bool
+	stopping bool // stopEverything is running: nothing new starts
 	sockLn   net.Listener
 	tasks    map[string]*Task
 	sessions map[string]*Session
@@ -49,8 +53,13 @@ type Session struct {
 	master  *os.File
 	out     *OutBuf
 	Started int64
-	closed  bool
+	once    sync.Once
 }
+
+// closeMaster releases the session's terminal (once).
+func (s *Session) closeMaster() { s.once.Do(func() { s.master.Close() }) }
+
+const maxSessions = 16 // live interactive sessions per environment; ended ones are kept for reading up to this many
 
 func randID(prefix string) string {
 	b := make([]byte, 6)
@@ -122,7 +131,20 @@ func (e *Env) ensureUp() (created bool, err error) {
 		return false, nil
 	}
 	e.mu.Unlock()
+	foreign := uidsInUse()
 	d.mu.Lock()
+	// The caller checked the Allow before queueing here, and a revoke, delete or uninstall may have run since
+	// (stopEverything holds the same opMu): never bring an environment back up for an Agent that lost it.
+	if d.reg.Agents[a.ID] != a || a.Consent != "allowed" || a.Orphaned {
+		d.mu.Unlock()
+		return false, oe("denied", "this agent is not allowed to run")
+	}
+	if a.Paused {
+		// paused while this request was on its way: an environment brought up now would not be frozen
+		reason := a.PauseReason
+		d.mu.Unlock()
+		return false, oe("paused", "work is paused (%s)", reason)
+	}
 	if a.Idx == 0 {
 		used := d.reg.usedIdx()
 		count := 0
@@ -137,7 +159,8 @@ func (e *Env) ensureUp() (created bool, err error) {
 			return false, oe("resource-limited", "at most %d environments per user", limit)
 		}
 		for i := 1; i < 250; i++ {
-			if !used[i] {
+			// skip a slot whose UIDs something else on this device already runs as (a vendor daemon)
+			if u := a.User*100000 + uidBase() + i*2; !used[i] && !foreign[u] && !foreign[u+1] {
 				a.Idx = i
 				break
 			}
@@ -149,6 +172,12 @@ func (e *Env) ensureUp() (created bool, err error) {
 		d.save()
 	}
 	d.mu.Unlock()
+	// An environment is isolated by its UIDs alone. If a process outside the runtime already runs as one of them,
+	// the Agent could signal and trace it: refuse rather than share an identity.
+	if foreign[a.agentUID()] || foreign[a.guiUID()] {
+		logf("env %s: uid %d or %d is used by another process on this device; set persist.sar.uid_base to a free block", a.ID, a.agentUID(), a.guiUID())
+		return false, oe("unavailable", "this device already uses the environment's user IDs (%d, %d) for something else", a.agentUID(), a.guiUID())
+	}
 
 	if !a.EnvCreated {
 		if err := createVolume(a); err != nil {
@@ -193,6 +222,7 @@ func (e *Env) ensureUp() (created bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	startedAt := procStart(pid)
 	if err := envNetUp(a, pid); err != nil {
 		syscall.Kill(p.pid, syscall.SIGKILL)
 		return false, oe("failed", "network: %v", err)
@@ -203,7 +233,7 @@ func (e *Env) ensureUp() (created bool, err error) {
 		return false, err
 	}
 	e.mu.Lock()
-	e.anchor, e.up, e.sockLn = p, true, ln
+	e.anchor, e.anchorAt, e.up, e.sockLn = p, startedAt, true, ln
 	e.mu.Unlock()
 	go func() {
 		for {
@@ -254,15 +284,25 @@ func startAnchor(kind string, a *Agent, root string, netPid int) (*proc, int, er
 		io.Copy(io.Discard, r)
 		r.Close()
 	}()
-	var errBuf strings.Builder
-	go func() { io.Copy(&errBuf, io.LimitReader(errR, 8192)); errR.Close() }()
+	errCh := make(chan string, 1) // what the helper wrote before it failed (it closes the pipe once it is ready)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(errR, 8192))
+		errCh <- string(b)
+		io.Copy(io.Discard, errR)
+		errR.Close()
+	}()
 	select {
 	case line := <-lineCh:
 		var pid int
 		if _, err := fmt.Sscanf(line, "READY %d", &pid); err != nil {
 			syscall.Kill(p.pid, syscall.SIGKILL)
 			p.wait(time.Second)
-			return nil, 0, oe("failed", "%s view: %s", kind, strings.TrimSpace(errBuf.String()))
+			msg := ""
+			select {
+			case msg = <-errCh:
+			case <-time.After(time.Second):
+			}
+			return nil, 0, oe("failed", "%s view: %s", kind, strings.TrimSpace(msg))
 		}
 		return p, pid, nil
 	case <-time.After(15 * time.Second):
@@ -273,10 +313,13 @@ func startAnchor(kind string, a *Agent, root string, netPid int) (*proc, int, er
 
 func writeRunFiles(a *Agent) error {
 	rd := runDir(a)
-	os.MkdirAll(filepath.Join(rd, "sock"), 0755)
+	os.MkdirAll(rd, 0755)
 	os.Chmod(rd, 0755)
-	os.Chown(filepath.Join(rd, "sock"), a.agentUID(), a.agentUID())
-	os.Chmod(filepath.Join(rd, "sock"), 0700)
+	// The contract socket's directory (the environment's /run/sar) stays root's: the Agent's group may enter it,
+	// nobody but sard creates names in it. sard changes the socket's owner by path, which is only safe there.
+	if err := ownDir(filepath.Join(rd, "sock"), 0, a.agentUID(), 0750); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(filepath.Join(rd, "bin")); err != nil {
 		os.Symlink(filepath.Join(dataDir, "envbin"), filepath.Join(rd, "bin"))
 	}
@@ -296,7 +339,41 @@ if [ -d /etc/profile.d ]; then for i in /etc/profile.d/*.sh; do [ -r "$i" ] && .
 		}
 		os.Chmod(filepath.Join(rd, name), 0644)
 	}
-	return nil
+	return writeBrowserPolicy(rd)
+}
+
+// browserFiles is the policy that keeps the browser's file:// addresses inside the Agent's home. The Agent drives
+// the browser's address bar, so checking the addresses it passes to gui.open is not enough: typed there,
+// file:///run/sar-gui/... would show the browser's own profile (cookies) and X authority.
+const browserFiles = `{
+  "URLBlocklist": ["file://*"],
+  "URLAllowlist": ["file:///home/agent/"]
+}
+`
+
+// writeBrowserPolicy prepares the directory the graphical view mounts over the browser's managed-policy directory:
+// the base image's own policy files plus browserFiles. Root owns it; the view mounts it read-only.
+func writeBrowserPolicy(rd string) error {
+	dir := filepath.Join(rd, "browser-policy")
+	if err := ownDir(dir, 0, 0, 0755); err != nil {
+		return err
+	}
+	src := filepath.Join(d.base.Mount, "etc/chromium/policies/managed")
+	entries, _ := os.ReadDir(src)
+	for _, en := range entries {
+		if !en.Type().IsRegular() || !strings.HasSuffix(en.Name(), ".json") || en.Name() == "zz-sar-files.json" {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(src, en.Name())); err == nil && len(b) < 1<<20 {
+			os.WriteFile(filepath.Join(dir, en.Name()), b, 0644)
+			os.Chmod(filepath.Join(dir, en.Name()), 0644)
+		}
+	}
+	p := filepath.Join(dir, "zz-sar-files.json")
+	if err := os.WriteFile(p, []byte(browserFiles), 0644); err != nil {
+		return err
+	}
+	return os.Chmod(p, 0644)
 }
 
 func installEnvBin() {
@@ -375,15 +452,22 @@ func mountVolume(a *Agent) error {
 	reown(m, u, g)
 	// root 0711 so the two environment users can reach their own subtrees only
 	os.Chmod(m, 0711)
-	mk := func(p string, uid, gid int, mode os.FileMode) {
-		os.MkdirAll(p, mode)
-		os.Chown(p, uid, gid)
-		os.Chmod(p, mode)
+	// The Agent owns home and can put a link where Downloads belongs (the GUI user likewise under gui): ownDir never
+	// follows one, so sard's root never changes the owner or mode of anything outside the volume.
+	for _, x := range []struct {
+		p        string
+		uid, gid int
+		perm     uint32
+	}{
+		{filepath.Join(m, "home"), u, u, 0750},               // Agent files; GUI user is in the agent group
+		{filepath.Join(m, "home", "Downloads"), u, u, 02770}, // browser downloads land here, in the Agent's group
+		{filepath.Join(m, "gui"), g, g, 0700},                // browser profile, X authority: GUI user only
+		{filepath.Join(m, "logs"), 0, 0, 0700},               // hosted-task logs (read through the contract)
+	} {
+		if err := ownDir(x.p, x.uid, x.gid, x.perm); err != nil {
+			return err
+		}
 	}
-	mk(filepath.Join(m, "home"), u, u, 0750)               // Agent files; GUI user is in the agent group
-	mk(filepath.Join(m, "home", "Downloads"), u, u, 02770) // browser downloads land here
-	mk(filepath.Join(m, "gui"), g, g, 0700)                // browser profile, X authority: GUI user only
-	mk(filepath.Join(m, "logs"), 0, 0, 0700)               // hosted-task logs (read through the contract)
 	os.RemoveAll(filepath.Join(m, "lost+found"))
 	return nil
 }
@@ -424,7 +508,7 @@ func reown(m string, u, g int) {
 			if os.Lchown(p, nu, ng) == nil {
 				n++
 				if fi.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 && fi.Mode()&os.ModeSymlink == 0 {
-					os.Chmod(p, fi.Mode()) // chown clears set-id bits; keep the file's own mode
+					chmodNoFollow(p, fi.Mode()) // chown clears set-id bits; keep the file's own mode
 				}
 			}
 		}
@@ -503,24 +587,86 @@ func (e *Env) agentEnv(extra map[string]string) []string {
 }
 
 func (e *Env) anchorPid(kind string) (int, error) {
+	pid, _, err := e.anchorRef(kind)
+	return pid, err
+}
+
+// anchorRef names the process that holds a view's namespaces: its PID and its start time. Nothing starts while the
+// environment is being stopped.
+func (e *Env) anchorRef(kind string) (int, string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.stopping {
+		return 0, "", oe("unavailable", "environment is stopping")
+	}
 	if kind == "gui" {
 		if e.gui == nil || e.gui.anchor == nil || e.gui.anchor.exited() {
-			return 0, oe("display-session-crashed", "the graphical session is not running")
+			return 0, "", oe("display-session-crashed", "the graphical session is not running")
 		}
-		return e.gui.anchorPid, nil
+		return e.gui.anchorPid, e.gui.anchorAt, nil
 	}
 	if !e.up || e.anchor == nil || e.anchor.exited() {
-		return 0, oe("unavailable", "environment is not running")
+		return 0, "", oe("unavailable", "environment is not running")
 	}
-	return e.anchor.pid, nil
+	return e.anchor.pid, e.anchorAt, nil
+}
+
+// procStart is a process's start time as the kernel reports it (field 22 of /proc/<pid>/stat), "" if it is gone.
+func procStart(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return ""
+	}
+	if f := strings.Fields(string(b[i+1:])); len(f) > 19 {
+		return f[19]
+	}
+	return ""
+}
+
+// agentProcs tells whether any process of the Agent's own user is alive in the environment: also one that an exec
+// or a task left behind in the background (nohup, setsid), which no task or session record shows.
+func (e *Env) agentProcs() bool {
+	return len(e.pidsOf(e.a.agentUID())) > 0
+}
+
+// pidsOf lists the environment's processes (its cgroup) that run as uid.
+func (e *Env) pidsOf(uid int) []int {
+	b, _ := os.ReadFile(cgroupDir(e.a) + "/cgroup.procs")
+	var out []int
+	for _, f := range strings.Fields(string(b)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat("/proc/" + f); err == nil && int(fi.Sys().(*syscall.Stat_t).Uid) == uid {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// killUID kills the environment's processes that run as uid.
+func (e *Env) killUID(uid int) {
+	for i := 0; i < 20; i++ {
+		pids := e.pidsOf(uid)
+		if len(pids) == 0 {
+			return
+		}
+		for _, pid := range pids {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // start launches a process inside the environment as the environment's agent or GUI user.
 func (e *Env) start(o runOpts) (*proc, error) {
 	a := e.a
-	pid, err := e.anchorPid(o.kind)
+	pid, startedAt, err := e.anchorRef(o.kind)
 	if err != nil {
 		return nil, err
 	}
@@ -537,7 +683,8 @@ func (e *Env) start(o runOpts) (*proc, error) {
 	if nproc == 0 {
 		nproc = 1024
 	}
-	args := []string{execHelper, "enter", "--pid", strconv.Itoa(pid), "--uid", strconv.Itoa(uid), "--gid", strconv.Itoa(uid),
+	args := []string{execHelper, "enter", "--pid", strconv.Itoa(pid), "--pid-start", startedAt, "--env-fd", "3",
+		"--uid", strconv.Itoa(uid), "--gid", strconv.Itoa(uid),
 		"--groups", strings.Join(groups, ","), "--cgroup", cgroupDir(a),
 		"--nproc", strconv.Itoa(nproc), "--oom", "200", "--setsid"}
 	if memcgV1() {
@@ -558,7 +705,31 @@ func (e *Env) start(o runOpts) (*proc, error) {
 	if env == nil {
 		env = e.agentEnv(o.env)
 	}
-	return spawn(args, env, o.stdin, o.stdout, o.stderr)
+	// The process's environment is the caller's to choose, so the helper, which starts as root, does not run with
+	// it: it reads it from descriptor 3 once it has given up its privileges.
+	envR, envW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	p, err := spawn(args, hostEnv, o.stdin, o.stdout, o.stderr, envR)
+	envR.Close()
+	if err != nil {
+		envW.Close()
+		return nil, err
+	}
+	go func() {
+		var b bytes.Buffer
+		for _, kv := range env {
+			if strings.IndexByte(kv, 0) < 0 {
+				b.WriteString(kv)
+				b.WriteByte(0)
+			}
+		}
+		envW.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		envW.Write(b.Bytes())
+		envW.Close()
+	}()
+	return p, nil
 }
 
 func argvFrom(req Req) ([]string, error) {
@@ -730,13 +901,16 @@ func (e *Env) launchTask(rec *TaskRec, resumed bool) error {
 	go func() {
 		p.wait(0)
 		lg.Close()
+		e.mu.Lock()
+		stopping := t.stopping
+		e.mu.Unlock()
 		d.mu.Lock()
 		rec.Ended = now()
 		code := p.status.ExitStatus()
 		switch {
-		case t.stopping != "":
-			rec.State, rec.Reason = "stopped", t.stopping
-			if t.stopping == "cancelled" {
+		case stopping != "":
+			rec.State, rec.Reason = "stopped", stopping
+			if stopping == "cancelled" {
 				rec.State = "cancelled"
 			}
 		case p.status.Signaled():
@@ -840,11 +1014,13 @@ func (e *Env) taskCancel(req Req) (map[string]any, error) {
 	}
 	e.mu.Lock()
 	t := e.tasks[id]
+	if t != nil && !t.p.exited() {
+		t.stopping = "cancelled"
+	}
 	e.mu.Unlock()
 	if t == nil || t.p.exited() {
 		return nil, oe("not-found", "no running task %s", id)
 	}
-	t.stopping = "cancelled"
 	syscall.Kill(-t.p.pid, syscall.SIGTERM)
 	syscall.Kill(t.p.pid, syscall.SIGTERM)
 	if !t.p.wait(5 * time.Second) {
@@ -866,23 +1042,45 @@ func (e *Env) sessionOpen(req Req) (map[string]any, error) {
 		name = "main"
 	}
 	e.mu.Lock()
+	live := 0
 	for _, s := range e.sessions {
 		if s.Name == name && !s.p.exited() {
 			e.mu.Unlock()
 			return map[string]any{"sessionId": s.ID, "existing": true}, nil
 		}
+		if !s.p.exited() {
+			live++
+		}
+	}
+	if live >= maxSessions {
+		e.mu.Unlock()
+		return nil, oe("resource-limited", "at most %d interactive sessions per environment", maxSessions)
+	}
+	// ended sessions stay readable, oldest dropped first, so the list cannot grow without bound
+	for len(e.sessions) >= maxSessions {
+		var oldest *Session
+		for _, s := range e.sessions {
+			if s.p.exited() && (oldest == nil || s.Started < oldest.Started) {
+				oldest = s
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		oldest.closeMaster()
+		delete(e.sessions, oldest.ID)
 	}
 	e.mu.Unlock()
-	m, slavePath, err := openPTY()
+	pid, err := e.anchorPid("agent")
 	if err != nil {
 		return nil, err
 	}
-	os.Chown(slavePath, e.a.agentUID(), e.a.agentUID())
-	sl, err := os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
+	// the terminal comes from the environment's own devpts instance, not from the phone's
+	m, sl, err := openPTY(fmt.Sprintf("/proc/%d/root", pid))
 	if err != nil {
-		m.Close()
 		return nil, err
 	}
+	sl.Chown(e.a.agentUID(), e.a.agentUID())
 	setWinsize(m, int(req.num("cols", 120)), int(req.num("rows", 40)))
 	argv, _ := argvFrom(req)
 	if argv == nil {
@@ -895,8 +1093,20 @@ func (e *Env) sessionOpen(req Req) (map[string]any, error) {
 		return nil, err
 	}
 	s := &Session{ID: randID("s-"), Name: name, p: p, master: m, out: newOutBuf(256 << 10), Started: now()}
-	go func() { io.Copy(s.out, m); s.out.close() }()
-	go func() { p.wait(0); s.out.close(); updateWakelock() }()
+	drained := make(chan struct{})
+	go func() { io.Copy(s.out, m); s.out.close(); close(drained) }()
+	go func() {
+		p.wait(0)
+		// what the shell printed last is still read, then the terminal is released (a job it left in the
+		// background loses its terminal, as when a terminal window closes)
+		select {
+		case <-drained:
+		case <-time.After(2 * time.Second):
+		}
+		s.closeMaster()
+		s.out.close()
+		updateWakelock()
+	}()
 	e.mu.Lock()
 	e.sessions[s.ID] = s
 	e.mu.Unlock()
@@ -974,7 +1184,7 @@ func (e *Env) sessionClose(req Req) (map[string]any, error) {
 		syscall.Kill(-s.p.pid, syscall.SIGKILL)
 		syscall.Kill(s.p.pid, syscall.SIGKILL)
 	}
-	s.master.Close()
+	s.closeMaster()
 	e.mu.Lock()
 	delete(e.sessions, s.ID)
 	e.mu.Unlock()
@@ -992,6 +1202,9 @@ func (e *Env) sessionViews() []any {
 	return out
 }
 
+// busy: hosted work is live. That is every task, session and graphical session sard started, and any other process
+// of the Agent's user still alive in the environment: work left in the background counts, is shown as running, holds
+// the wake lock, and is stopped by Force stop and by the power policy like the rest.
 func (e *Env) busy() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1008,7 +1221,7 @@ func (e *Env) busy() bool {
 	if e.gui != nil && e.gui.State == "running" {
 		return true
 	}
-	return false
+	return e.agentProcs()
 }
 
 // stopEverything kills every process of the environment (cgroup.kill), marks running tasks with reason, and
@@ -1018,6 +1231,7 @@ func (e *Env) stopEverything(reason string) {
 	defer e.opMu.Unlock()
 	a := e.a
 	e.mu.Lock()
+	e.stopping = true // from here start() refuses (anchorRef)
 	for _, t := range e.tasks {
 		if !t.p.exited() {
 			t.stopping = reason
@@ -1047,7 +1261,7 @@ func (e *Env) stopEverything(reason string) {
 		t.p.wait(time.Second)
 	}
 	for id, s := range e.sessions {
-		s.master.Close()
+		s.closeMaster()
 		delete(e.sessions, id)
 	}
 	if e.gui != nil {
@@ -1069,6 +1283,21 @@ func (e *Env) stopEverything(reason string) {
 		syscall.Kill(anchor.pid, syscall.SIGKILL)
 		anchor.wait(2 * time.Second)
 	}
+	// A process whose start was already under way joins the cgroup a moment later. The namespaces are gone now, so
+	// a later one cannot enter at all; one that got in before they went is in the cgroup and is killed here.
+	quiet := 0
+	for i := 0; i < 40 && quiet < 3; i++ {
+		os.WriteFile(cg+"/cgroup.kill", []byte("1"), 0644)
+		if b, _ := os.ReadFile(cg + "/cgroup.procs"); strings.TrimSpace(string(b)) == "" {
+			quiet++
+		} else {
+			quiet = 0
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	e.mu.Lock()
+	e.stopping = false
+	e.mu.Unlock()
 	envNetDown(a)
 	updateWakelock()
 }

@@ -40,14 +40,20 @@ You need **all** of these:
 
 | Setup | Result |
 |---|---|
-| Android 14 emulator rooted with Magisk 26.4 (rootAVD), module installed with `magisk --install-module`, SELinux enforcing | full acceptance suite (175 checks): A-STORAGE and A-UNIN failed because of workspaces left on the emulator by earlier test runs (A-STORAGE stopped early, so 3 of its checks did not run); every other check passed. Re-run from a clean state, those two passed too (25 of 25 checks). Includes a module update (1.2.0 → 1.2.1) with a reboot, and a second Android user |
-| The same runtime built into Android 14, 15, 16 and 17 system images | 175 checks, 0 failed each ([ACCEPTANCE.md](ACCEPTANCE.md)) |
+| Android 14 emulator rooted with Magisk 26.4 (rootAVD), module 1.3.0 installed with `magisk --install-module`, SELinux enforcing | full acceptance suite (194 checks): 190 passed. Three checks of the VPN scenario failed because the test VPN did not come up the first time, and one of the restart scenario because the emulator program crashed during the restart; both scenarios passed when run again (18 of 18). Includes the attack scenario A-SEC, a module update (1.3.0 → 1.3.1) with a reboot, and a second Android user |
+| The same runtime built into Android 14, 15, 16 and 17 system images | 194 checks, 0 failed each ([ACCEPTANCE.md](ACCEPTANCE.md)) |
 
 Building the module found two problems, now fixed: the app could not identify apps in a second
 Android user (it now gets that permission from the module's allowlist), and a test read typed text before it had
-all arrived. In the first full run, one app request got no reply (the runtime was idle; the request never seemed
-to reach it). It did not happen again in about ten later runs of the same steps, so its cause is unknown. If an app
-waits forever for SAR on your phone, force-stop the app and try again.
+all arrived. In the first full run of 1.2.0, one app request got no reply (the runtime was idle; the request never
+seemed to reach it). It did not happen again on the module, in about ten later runs of the same steps or in the
+1.3.0 runs; it was seen once more on a system image while two emulators ran at once. Its cause is unknown. If an
+app waits forever for SAR on your phone, force-stop the app and try again.
+
+Version 1.3.0 hardens the runtime against a hostile Agent, web page or app (the list is in the
+[README](README.md), "How it works"). Two of its changes are specific to this install: the base image in `/data/sar`
+is made root-only when the module is installed (before, a file pushed with adb stayed writable by the shell user),
+and `sard` is no longer restarted outside its SELinux domain after a crash.
 
 **Not tested:** real phones, KernelSU, APatch, Magisk newer than 26.4, and rooted Android 15–17. They are expected
 to work the same way (the module uses only standard module features), but nobody has checked.
@@ -61,7 +67,8 @@ to work the same way (the module uses only standard module features), but nobody
 - Loads SELinux rules for SAR's own types at boot (`sepolicy.rule`).
 - Starts `sard` at boot (`service.sh`), as root, in its own SELinux domain.
 - Keeps its data in `/data/sar` (the base image, its registry, logs) and Agent workspaces in
-  `/data/misc_ce/<user>/sar`.
+  `/data/misc_ce/<user>/sar`. The installer makes the base image root's alone (owner root, mode 0600): programs in
+  it run inside every Agent workspace, so nothing but root may change it.
 - Adds firewall rules (iptables chains `sar_*`) and routing rules (priorities 17900–17998) for Agent networks.
 
 ## Get the two files
@@ -93,7 +100,7 @@ Replace `SERIAL` with your phone's serial from `adb devices`. Check every output
    adb -s SERIAL push sar-base.img /data/local/tmp/sar-base.img
    ```
    ```bash
-   adb -s SERIAL push sar-module-1.2.0.zip /data/local/tmp/sar-module.zip
+   adb -s SERIAL push sar-module-1.3.0.zip /data/local/tmp/sar-module.zip
    ```
 4. **Install the module.** Use the command for your root framework:
    - Magisk:

@@ -5,16 +5,21 @@
 //       Builds one private filesystem view of an Agent environment and holds its namespaces open.
 //       Prints "READY <pid>" on stdout once the view is complete, then sleeps until killed.
 //       kind=agent: base read-only + nosuid, the Agent volume at /home/agent, contract socket dir at /run/sar.
-//       kind=gui:   same base but suid allowed (chromium's setuid sandbox), the Agent volume (for upload and
-//                   download) and the browser state at /run/sar-gui. The Agent's own view never sees it.
+//       kind=gui:   same base, nosuid too, except the one file that must be set-user-ID: chromium's sandbox helper,
+//                   bound on its own without nosuid. The Agent volume (for upload and download) and the browser
+//                   state at /run/sar-gui. The Agent's own view never sees it.
 //       Both views get a fresh /dev, /dev/pts instance, /dev/shm, /tmp, and /proc mounted hidepid=invisible,
 //       so processes of other UIDs (other environments, Android, the GUI user) are not listed.
 //       Without --netns-pid a new network namespace is created (own loopback, FR-ISO-06); with it the view
 //       joins that environment's network namespace.
 //
-//   sar-exec enter --pid ANCHOR --uid U --gid G [--groups a,b] [--cwd DIR] [--cgroup DIR] [--memcg DIR]
-//                  [--nproc N] [--oom ADJ] [--restrict] [--setsid] [--ctty] -- ARGV...
+//   sar-exec enter --pid ANCHOR [--pid-start T] --uid U --gid G [--groups a,b] [--cwd DIR] [--cgroup DIR]
+//                  [--memcg DIR] [--nproc N] [--oom ADJ] [--env-fd N] [--restrict] [--setsid] [--ctty] -- ARGV...
 //       Joins the anchor's namespaces, switches to U/G, and execs ARGV inside the environment.
+//       --pid-start: the anchor's start time (field 22 of /proc/PID/stat); a process that merely has the anchor's
+//       old PID is refused. --env-fd: the environment for ARGV, NUL-separated NAME=VALUE entries read from that
+//       descriptor after the switch to U/G. The caller of the contract chooses it, so nothing that runs as root
+//       here ever runs with it.
 //       --restrict: empty capability bounding set and no_new_privs (Agent processes). GUI processes keep the
 //       bounding set so the browser's setuid sandbox can start.
 //
@@ -39,6 +44,8 @@
 #include <unistd.h>
 #include <linux/capability.h>
 
+extern char **environ;
+
 static void die(const char *what) {
   fprintf(stderr, "sar-exec: %s: %s\n", what, strerror(errno));
   exit(126);
@@ -62,6 +69,10 @@ static int flag(int argc, char **argv, const char *name) {
   return 0;
 }
 static void path(char *out, size_t n, const char *root, const char *rel) { snprintf(out, n, "%s%s", root, rel); }
+
+#ifndef MS_NOSYMFOLLOW
+#define MS_NOSYMFOLLOW 256 /* Linux 5.10 */
+#endif
 
 static void bindm(const char *src, const char *dst, unsigned long extra, int ro) {
   if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL)) diex("bind", dst);
@@ -98,9 +109,31 @@ static int do_anchor(int argc, char **argv) {
   sethostname(host ? host : "sar", strlen(host ? host : "sar"));
 
   char p[4096], q[4096];
-  // base: read-only; Agent view also nosuid
-  bindm(base, root, MS_NODEV | (gui ? 0 : MS_NOSUID), 1);
-  path(p, sizeof p, root, "/home/agent"); bindm(home, p, MS_NOSUID | MS_NODEV, 0);
+  // base: read-only and nosuid in both views. The graphical view needs exactly one set-user-ID program, the
+  // browser's sandbox helper: it is bound as a file of its own without nosuid, so no other set-user-ID file of
+  // the base (su, mount, passwd, ...) can raise privileges there.
+  bindm(base, root, MS_NODEV | MS_NOSUID, 1);
+  if (gui) {
+    snprintf(q, sizeof q, "%s/usr/lib/chromium/chrome-sandbox", base);
+    path(p, sizeof p, root, "/usr/lib/chromium/chrome-sandbox");
+    if (!access(q, F_OK)) bindm(q, p, MS_NODEV, 1);
+    // the browser's managed policy, prepared by sard: the base image's own files plus the rule that keeps
+    // file:// addresses inside the Agent's home
+    snprintf(q, sizeof q, "%s/browser-policy", run);
+    path(p, sizeof p, root, "/etc/chromium/policies/managed");
+    if (!access(q, F_OK) && !access(p, F_OK)) bindm(q, p, MS_NOSUID | MS_NODEV | MS_NOEXEC, 1);
+  }
+  path(p, sizeof p, root, "/home/agent");
+  if (gui) {
+    // The browser opens the Agent's files but follows none of the Agent's links: a link in the home pointing at
+    // the browser's own state (/run/sar-gui: cookies, X authority) would otherwise be read with the browser's
+    // identity. An older kernel ignores or refuses the flag; sard logs when the mount does not carry it.
+    if (mount(home, p, NULL, MS_BIND | MS_REC, NULL)) diex("bind", p);
+    if (mount(NULL, p, NULL, MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOSYMFOLLOW, NULL) &&
+        mount(NULL, p, NULL, MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV, NULL)) diex("remount", p);
+  } else {
+    bindm(home, p, MS_NOSUID | MS_NODEV, 0);
+  }
   path(p, sizeof p, root, "/tmp"); tmpfs(p, "mode=1777,size=512m", 0);
   path(p, sizeof p, root, "/var/tmp"); tmpfs(p, "mode=1777,size=64m", 0);
   path(p, sizeof p, root, "/run"); tmpfs(p, "mode=0755,size=16m", 0);
@@ -154,8 +187,12 @@ static int do_anchor(int argc, char **argv) {
   // bring up loopback (the daemon configures eth0 from outside)
   printf("READY %d\n", getpid());
   fflush(stdout);
+  // nothing more is said: sard's ends of the pipes close with ours
   int devnull = open("/dev/null", O_RDWR);
-  if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); }
+  if (devnull >= 0) {
+    dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2);
+    if (devnull > 2) close(devnull);
+  }
   signal(SIGTERM, SIG_DFL);
   for (;;) pause();
 }
@@ -167,6 +204,50 @@ static void writefile(const char *p, const char *v) {
   close(fd);
 }
 
+// The start time of process pid as text (field 22 of /proc/PID/stat), "" if it cannot be read.
+static void proc_start(const char *pid, char *out, size_t n) {
+  char p[64], buf[1024];
+  out[0] = 0;
+  snprintf(p, sizeof p, "/proc/%s/stat", pid);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t len = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (len <= 0) return;
+  buf[len] = 0;
+  char *s = strrchr(buf, ')');   // the command name may contain spaces and parentheses
+  if (!s) return;
+  int field = 2;
+  for (char *t = strtok(s + 1, " "); t; t = strtok(NULL, " ")) {
+    if (++field == 22) { snprintf(out, n, "%s", t); return; }
+  }
+}
+
+// Reads the environment for ARGV from fd: NUL-separated NAME=VALUE entries, at most 1 MiB.
+static char **read_env(int fd) {
+  size_t cap = 1 << 20, len = 0;
+  char *buf = malloc(cap + 1);
+  if (!buf) die("environment");
+  for (;;) {
+    ssize_t r = read(fd, buf + len, cap - len);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) die("read environment");
+    if (r == 0) break;
+    len += (size_t)r;
+    if (len == cap) { errno = E2BIG; die("environment"); }
+  }
+  close(fd);
+  buf[len] = 0;
+  size_t count = 0;
+  for (size_t i = 0; i < len; i++) if (!buf[i]) count++;
+  char **env = calloc(count + 2, sizeof(char *));
+  if (!env) die("environment");
+  size_t k = 0;
+  for (char *s = buf; s < buf + len; s += strlen(s) + 1) if (*s && strchr(s, '=')) env[k++] = s;
+  env[k] = NULL;
+  return env;
+}
+
 static int do_enter(int argc, char **argv) {
   int at = -1;
   for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--")) { at = i + 1; break; }
@@ -174,6 +255,7 @@ static int do_enter(int argc, char **argv) {
   const char *pid = opt(argc, argv, "--pid"), *uid = opt(argc, argv, "--uid"), *gid = opt(argc, argv, "--gid");
   const char *groups = opt(argc, argv, "--groups"), *cwd = opt(argc, argv, "--cwd"), *cg = opt(argc, argv, "--cgroup");
   const char *memcg = opt(argc, argv, "--memcg"), *nproc = opt(argc, argv, "--nproc"), *oom = opt(argc, argv, "--oom");
+  const char *pidstart = opt(argc, argv, "--pid-start"), *envfd = opt(argc, argv, "--env-fd");
   if (!pid || !uid || !gid) { fprintf(stderr, "enter: missing --pid/--uid/--gid\n"); return 2; }
   uid_t u = (uid_t)atol(uid); gid_t g = (gid_t)atol(gid);
   if (u == 0 || g == 0) { fprintf(stderr, "enter: refusing uid/gid 0\n"); return 2; }
@@ -191,6 +273,13 @@ static int do_enter(int argc, char **argv) {
     fds[i] = open(p, O_RDONLY | O_CLOEXEC);
     if (fds[i] < 0) diex("open", p);
   }
+  // The handles are open: if PID is still the process that started at the given time, they are that process's
+  // namespaces. If the anchor died and its PID went to another process, they are not, and nothing is joined.
+  if (pidstart && *pidstart) {
+    char now[64];
+    proc_start(pid, now, sizeof now);
+    if (strcmp(now, pidstart)) { fprintf(stderr, "sar-exec: the environment's anchor is gone\n"); return 126; }
+  }
   for (int i = 0; i < 3; i++) { if (setns(fds[i], nst[i])) diex("setns", ns[i]); close(fds[i]); }
   if (chdir("/")) die("chdir /");
   // supplementary groups
@@ -201,13 +290,16 @@ static int do_enter(int argc, char **argv) {
   }
   if (nproc) { struct rlimit rl = {(rlim_t)atol(nproc), (rlim_t)atol(nproc)}; setrlimit(RLIMIT_NPROC, &rl); }
   if (flag(argc, argv, "--restrict")) {
-    for (int c = 0; c <= CAP_LAST_CAP; c++) prctl(PR_CAPBSET_DROP, c, 0, 0, 0);
+    // every capability the running kernel knows, not only those this file was compiled against
+    for (int c = 0; prctl(PR_CAPBSET_READ, c, 0, 0, 0) >= 0; c++) prctl(PR_CAPBSET_DROP, c, 0, 0, 0);
   }
   if (setgroups(ng, gl)) die("setgroups");
   if (setresgid(g, g, g)) die("setgid");
   if (setresuid(u, u, u)) die("setuid");
   if (flag(argc, argv, "--restrict") && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) die("no_new_privs");
   prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+  // from here on this process is the environment's user: take the environment the caller chose
+  if (envfd) environ = read_env(atoi(envfd));
   umask(022);
   if (cwd && chdir(cwd)) { if (chdir("/home/agent")) chdir("/"); }
   if (!cwd && chdir("/home/agent")) chdir("/");

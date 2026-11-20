@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -27,9 +28,12 @@ var (
 )
 
 const (
-	systemUID     = 1000
-	maxEnvsPerUsr = 8
-	revokeBound   = 5 * time.Second // FR-REV-01: documented stop bound
+	systemUID       = 1000
+	maxEnvsPerUsr   = 8
+	maxAgentsPerApp = 32              // registered Agent names of one app in one Android user
+	revokeBound     = 5 * time.Second // FR-REV-01: documented stop bound
+	promptLife      = 3 * time.Minute // a consent prompt nobody answered is taken to be gone after this
+	promptAgain     = 5 * time.Second // the same dialog is not put on screen again sooner than this
 )
 
 func envOr(k, def string) string {
@@ -77,12 +81,76 @@ type D struct {
 	base    *BaseInfo
 	sys     *SysChannel
 	waiters map[string][]chan struct{} // consent / delete decisions
-	pending map[string]*pendingDelete
+	prompts map[string]int64           // agent id -> when its consent prompt was put on screen
+	pending map[string]*pendingDelete  // agent id -> the delete confirmation an app asked for
+	nags    map[string]*nag            // app (user/package) -> its system dialogs the person refused in a row
 	bootID  string
 }
 
+// pendingDelete is a delete confirmation an app asked for. done is closed when the person answers.
 type pendingDelete struct {
-	ch chan bool
+	done  chan struct{}
+	ok    bool
+	shown int64 // when the dialog was last put on screen
+}
+
+// nag counts the system dialogs (consent prompts, delete confirmations) of one app that the person refused in a
+// row. It is kept per app, not per Agent: an app can register many Agent names, and would otherwise get a fresh
+// allowance of prompts with each.
+type nag struct {
+	n  int
+	at int64
+}
+
+func appKey(a *Agent) string { return strconv.Itoa(a.User) + "/" + a.Pkg }
+
+// refused records that the person refused a dialog of a's app (d.mu held).
+func (d *D) refused(a *Agent) {
+	g := d.nags[appKey(a)]
+	if g == nil || now()-g.at > 24*3600_000 {
+		g = &nag{}
+		d.nags[appKey(a)] = g
+	}
+	g.n++
+	g.at = now()
+}
+
+// nagLeft is how long a's app still has to wait before it may show a system dialog again (d.mu held).
+func (d *D) nagLeft(a *Agent) int64 {
+	g := d.nags[appKey(a)]
+	if g == nil {
+		return 0
+	}
+	if now()-g.at > 24*3600_000 {
+		delete(d.nags, appKey(a))
+		return 0
+	}
+	return denyCooldown(g.n) - (now() - g.at)
+}
+
+// dialogBusy tells whether another Agent of a's app has a system dialog waiting for an answer (d.mu held): one
+// dialog per app at a time, so an app cannot stack them by asking under many Agent names.
+func (d *D) dialogBusy(a *Agent) bool {
+	life := promptLife.Milliseconds()
+	for id, at := range d.prompts {
+		if now()-at >= life {
+			delete(d.prompts, id)
+			continue
+		}
+		if b := d.reg.Agents[id]; id != a.ID && b != nil && b.User == a.User && b.Pkg == a.Pkg && b.Consent == "pending" {
+			return true
+		}
+	}
+	for id, pd := range d.pending {
+		if now()-pd.shown >= life {
+			delete(d.pending, id)
+			continue
+		}
+		if b := d.reg.Agents[id]; id != a.ID && b != nil && b.User == a.User && b.Pkg == a.Pkg {
+			return true
+		}
+	}
+	return false
 }
 
 var d *D
@@ -100,6 +168,7 @@ func daemonMain() {
 		regPath: filepath.Join(dataDir, "registry.json"),
 		envs:    map[string]*Env{},
 		waiters: map[string][]chan struct{}{},
+		prompts: map[string]int64{}, nags: map[string]*nag{},
 		pending: map[string]*pendingDelete{},
 	}
 	d.reg = loadRegistry(d.regPath)
@@ -335,18 +404,64 @@ func (d *D) serve(uc *net.UnixConn, envAgent *Agent) {
 		cl.Kind = "app"
 	}
 	c := &Conn{c: uc, r: bufio.NewReaderSize(uc, 64<<10)}
+	// Any app can open this socket. An app the person has not allowed gets a few connections and small requests;
+	// allowed apps and environments get more, still bounded, so no caller can exhaust sard's memory or descriptors.
+	key, maxConns := "", 0
+	switch cl.Kind {
+	case "app":
+		key, maxConns = "app:"+strconv.Itoa(uid), maxConnsUnknown
+		if d.uidAllowed(uid) {
+			maxConns = maxConnsApp
+		}
+	case "env":
+		key, maxConns = "env:"+envAgent.ID, maxConnsApp
+	}
+	if key != "" {
+		if !connEnter(key, maxConns) {
+			c.send(map[string]any{"ok": false, "error": "resource-limited", "message": "too many connections"})
+			return
+		}
+		defer connLeave(key)
+	}
 	for {
-		line, err := c.r.ReadBytes('\n')
-		if len(line) == 0 && err != nil {
+		maxL := maxLine
+		if cl.Kind == "app" && !d.uidAllowed(uid) {
+			maxL = maxLineUnknown
+		}
+		var release func()
+		reserve := func() bool {
+			r, ok := memEnter(uid, maxL)
+			release = r
+			return ok
+		}
+		if cl.Kind == "system" {
+			reserve = nil
+		}
+		line, err := c.readLine(maxL, reserve)
+		done := func() {
+			if release != nil {
+				release()
+			}
+		}
+		if err == errLineTooLong || err == errLineBusy {
+			done()
+			c.send(map[string]any{"ok": false, "error": "resource-limited", "message": err.Error()})
+			return
+		}
+		if err != nil {
+			done()
 			return
 		}
 		var req Req
 		if json.Unmarshal(line, &req) != nil {
+			done()
 			c.send(map[string]any{"ok": false, "error": "bad-request", "message": "not JSON"})
 			continue
 		}
+		line = nil
 		id := req["id"]
 		res, err := d.handle(cl, c, req)
+		done()
 		if err == errRaw {
 			return
 		}
@@ -420,6 +535,15 @@ func (d *D) agentFor(cl *Caller, req Req, create bool) (*Agent, error) {
 		return nil, oe("denied", "agent %q is not registered", name)
 	}
 	if a == nil {
+		n := 0
+		for _, x := range d.reg.Agents {
+			if x.User == cl.User && x.Pkg == app.Pkg && !x.Retained {
+				n++
+			}
+		}
+		if n >= maxAgentsPerApp {
+			return nil, oe("resource-limited", "at most %d agents per app", maxAgentsPerApp)
+		}
 		a = &Agent{ID: id, User: cl.User, Pkg: app.Pkg, Cert: app.Cert, Name: name, AppLabel: app.Label,
 			Consent: "pending", Net: app.Internet, Created: now()}
 		d.reg.Agents[id] = a
@@ -464,6 +588,42 @@ func (d *D) requireAllowed(a *Agent) error {
 	return nil
 }
 
+// allowedUIDs caches which app UIDs own an Agent the person has allowed (they get the larger request limits).
+var allowedUIDs = &uidCache{}
+
+type uidCache struct {
+	sync.Mutex
+	at    time.Time
+	m     map[int]bool
+	stale atomic.Bool
+}
+
+// reset takes no lock: it is called with d.mu held, and uidAllowed takes d.mu while holding the cache's lock.
+func (c *uidCache) reset() { c.stale.Store(true) }
+
+func (d *D) uidAllowed(uid int) bool {
+	c := allowedUIDs
+	c.Lock()
+	defer c.Unlock()
+	if c.m == nil || c.stale.Swap(false) || time.Since(c.at) > 5*time.Second {
+		d.mu.Lock()
+		var as []*Agent
+		for _, a := range d.reg.Agents {
+			if a.Consent == "allowed" && !a.Orphaned {
+				as = append(as, a)
+			}
+		}
+		d.mu.Unlock()
+		c.m, c.at = map[int]bool{}, time.Now()
+		for _, a := range as {
+			if u := appUID(a); u >= 0 {
+				c.m[u] = true
+			}
+		}
+	}
+	return c.m[uid]
+}
+
 func (d *D) env(a *Agent) *Env {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -475,22 +635,30 @@ func (d *D) env(a *Agent) *Env {
 	return e
 }
 
+// stateOf and agentView read an Agent's record while other requests change it: the fields are copied under d.mu
+// and everything else is worked out from the copy.
 func (d *D) stateOf(a *Agent) string {
 	d.mu.Lock()
 	e := d.envs[a.ID]
+	c := *a
 	d.mu.Unlock()
+	return d.stateFrom(&c, e)
+}
+
+// stateFrom works out the state from c, a copy of the Agent's record taken under d.mu.
+func (d *D) stateFrom(c *Agent, e *Env) string {
 	switch {
-	case a.Orphaned:
+	case c.Orphaned:
 		return "uninstalled"
-	case a.Consent == "pending":
+	case c.Consent == "pending":
 		return "consent-pending"
-	case a.Consent == "denied":
+	case c.Consent == "denied":
 		return "denied"
-	case a.Consent == "revoked":
+	case c.Consent == "revoked":
 		return "revoked"
-	case a.EnvCreated && !ceAvailable(a.User):
+	case c.EnvCreated && !ceAvailable(c.User):
 		return "unavailable"
-	case a.Paused:
+	case c.Paused:
 		return "paused"
 	}
 	if e != nil {
@@ -498,61 +666,70 @@ func (d *D) stateOf(a *Agent) string {
 			return "user-controlled"
 		}
 	}
-	if a.Limited != nil && now()-a.Limited.At < 60_000 {
+	if c.Limited != nil && now()-c.Limited.At < 60_000 {
 		return "resource-limited"
 	}
 	if e != nil && e.busy() {
 		return "running"
 	}
-	if a.Interrupted != nil {
+	if c.Interrupted != nil {
 		return "interrupted"
 	}
 	return "ready"
 }
 
 func (d *D) agentView(a *Agent, full bool) map[string]any {
-	st := d.stateOf(a)
-	m := map[string]any{
-		"agentId": a.ID, "agent": a.Name, "pkg": a.Pkg, "appLabel": a.AppLabel, "user": a.User,
-		"state": st, "consent": a.Consent, "envCreated": a.EnvCreated, "network": a.Net,
-	}
-	if a.Paused {
-		m["pauseReason"] = a.PauseReason
-	}
-	if a.Interrupted != nil {
-		m["interrupted"] = a.Interrupted
-	}
-	if a.Limited != nil {
-		m["limited"] = a.Limited
-	}
-	if a.RestoreOffer {
-		m["restoreOffer"] = true
-	}
-	if a.Retained {
-		m["retained"] = true
-	}
 	d.mu.Lock()
 	e := d.envs[a.ID]
+	c := *a
+	// the slices are appended to and pruned in place by other requests: the view gets its own
+	c.Events = append([]Event(nil), a.Events...)
+	c.Tasks = append([]*TaskRec(nil), a.Tasks...)
+	var recs []TaskRec
+	if e == nil {
+		for _, t := range a.Tasks {
+			recs = append(recs, *t)
+		}
+	}
 	d.mu.Unlock()
+	m := map[string]any{
+		"agentId": c.ID, "agent": c.Name, "pkg": c.Pkg, "appLabel": c.AppLabel, "user": c.User,
+		"state": d.stateFrom(&c, e), "consent": c.Consent, "envCreated": c.EnvCreated, "network": c.Net,
+	}
+	if c.Paused {
+		m["pauseReason"] = c.PauseReason
+	}
+	if c.Interrupted != nil {
+		m["interrupted"] = c.Interrupted
+	}
+	if c.Limited != nil {
+		m["limited"] = c.Limited
+	}
+	if c.RestoreOffer {
+		m["restoreOffer"] = true
+	}
+	if c.Retained {
+		m["retained"] = true
+	}
 	if e != nil {
 		m["tasks"] = e.taskViews()
 		m["sessions"] = e.sessionViews()
 		if g := e.guiSnapshot(); g != nil {
 			m["gui"] = g
 		}
-	} else if len(a.Tasks) > 0 {
+	} else if len(recs) > 0 {
 		var tv []any
-		for _, t := range a.Tasks {
-			tv = append(tv, t)
+		for i := range recs {
+			tv = append(tv, &recs[i])
 		}
 		m["tasks"] = tv
 	}
 	if full {
-		m["events"] = a.Events
-		if a.EnvCreated {
-			m["storage"] = volumeUsage(a)
+		m["events"] = c.Events
+		if c.EnvCreated {
+			m["storage"] = volumeUsage(&c)
 		}
-		m["cert"] = a.Cert
+		m["cert"] = c.Cert
 	}
 	return m
 }
@@ -585,7 +762,7 @@ func (d *D) handle(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return d.requestConsent(a, time.Duration(req.num("waitMs", 120000))*time.Millisecond)
+		return d.requestConsent(cl, a, time.Duration(req.num("waitMs", 120000))*time.Millisecond)
 	}
 	a, err := d.agentFor(cl, req, false)
 	if err != nil {
@@ -595,7 +772,7 @@ func (d *D) handle(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 	case "status":
 		return d.agentView(a, cl.Kind != "env"), nil
 	case "delete":
-		return d.appDelete(a, time.Duration(req.num("waitMs", 120000))*time.Millisecond)
+		return d.appDelete(cl, a, time.Duration(req.num("waitMs", 120000))*time.Millisecond)
 	}
 	if err := d.requireAllowed(a); err != nil {
 		return nil, err
@@ -648,6 +825,9 @@ func (d *D) handle(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 	case "gui.open":
 		return e.guiOpen(req)
 	case "gui.stop":
+		if e.userControlled() {
+			return nil, errUserControlled()
+		}
 		return e.guiStop("stopped by agent")
 	case "connect":
 		return nil, e.connect(c, req)
@@ -691,11 +871,61 @@ func (d *D) hello(cl *Caller) map[string]any {
 
 // ---- consent ----
 
-func (d *D) requestConsent(a *Agent, wait time.Duration) (map[string]any, error) {
+// denyCooldown is how long an app must wait before a system dialog is shown for it again after the person refused
+// n of them in a row: the second ask is immediate, then 30 s, 1 min, 2 min ... up to an hour.
+func denyCooldown(n int) int64 {
+	if n < 2 {
+		return 0
+	}
+	ms := int64(30_000)
+	for i := 2; i < n && ms < 3_600_000; i++ {
+		ms *= 2
+	}
+	if ms > 3_600_000 {
+		ms = 3_600_000
+	}
+	return ms
+}
+
+func (d *D) requestConsent(cl *Caller, a *Agent, wait time.Duration) (map[string]any, error) {
+	if wait < 0 {
+		wait = 0
+	}
+	if wait > 10*time.Minute {
+		wait = 10 * time.Minute
+	}
+	d.mu.Lock()
+	allowed := a.Consent == "allowed"
+	d.mu.Unlock()
+	if allowed {
+		return map[string]any{"agentId": a.ID, "state": d.stateOf(a), "decision": "allowed"}, nil
+	}
+	// The prompt is shown only to a person who is looking at the app that asks: an app in the background could
+	// otherwise put it over whatever they are doing, timed to catch a tap meant for something else.
+	if cl.Kind == "app" && !uidInFront(cl.UID) {
+		return nil, oe("not-in-foreground", "ask for consent while the app is on screen")
+	}
 	d.mu.Lock()
 	if a.Consent == "allowed" {
 		d.mu.Unlock()
 		return map[string]any{"agentId": a.ID, "state": d.stateOf(a), "decision": "allowed"}, nil
+	}
+	if left := d.nagLeft(a); left > 0 {
+		// the person refused this app more than once: no prompt comes straight back, under any Agent name
+		dec := a.Consent
+		d.mu.Unlock()
+		return map[string]any{"agentId": a.ID, "state": d.stateOf(a), "decision": dec, "retryAfterMs": left}, nil
+	}
+	if d.dialogBusy(a) {
+		d.mu.Unlock()
+		return nil, oe("resource-limited", "another prompt of this app is waiting for an answer")
+	}
+	// The prompt for this Agent may already be on screen (the app asked a moment ago): it is not shown again
+	// sooner than promptAgain, so an app cannot make it flicker by asking in a loop. This request waits for the
+	// answer like the first.
+	show := a.Consent != "pending" || now()-d.prompts[a.ID] >= promptAgain.Milliseconds()
+	if show {
+		d.prompts[a.ID] = now()
 	}
 	if a.Consent != "pending" {
 		// asking again after Deny or revoke shows the system prompt again
@@ -707,15 +937,31 @@ func (d *D) requestConsent(a *Agent, wait time.Duration) (map[string]any, error)
 	d.waiters[a.ID] = append(d.waiters[a.ID], ch)
 	restore := a.RestoreOffer
 	d.mu.Unlock()
-	if err := d.sys.notify(map[string]any{"evt": "consent", "agentId": a.ID, "pkg": a.Pkg, "appLabel": a.AppLabel,
-		"agent": a.Name, "restoreOffer": restore, "user": a.User}); err != nil {
-		return nil, err
+	if show {
+		if err := d.sys.notify(map[string]any{"evt": "consent", "agentId": a.ID, "pkg": a.Pkg, "appLabel": a.AppLabel,
+			"agent": a.Name, "restoreOffer": restore, "user": a.User}); err != nil {
+			d.mu.Lock()
+			delete(d.prompts, a.ID)
+			d.mu.Unlock()
+			return nil, err
+		}
 	}
 	select {
 	case <-ch:
 	case <-time.After(wait):
 	}
 	d.mu.Lock()
+	// a waiter that gave up leaves the list (a decision removes the whole list)
+	ws := d.waiters[a.ID]
+	for i, w := range ws {
+		if w == ch {
+			d.waiters[a.ID] = append(ws[:i:i], ws[i+1:]...)
+			break
+		}
+	}
+	if len(d.waiters[a.ID]) == 0 {
+		delete(d.waiters, a.ID)
+	}
 	dec := a.Consent
 	d.mu.Unlock()
 	return map[string]any{"agentId": a.ID, "state": d.stateOf(a), "decision": dec}, nil
@@ -735,8 +981,11 @@ func (d *D) wake(id string) {
 func (d *D) decide(a *Agent, allow, restore bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.prompts, a.ID)
+	allowedUIDs.reset()
 	if !allow {
 		a.Consent = "denied"
+		d.refused(a)
 		a.RestoreOffer = false
 		a.event("denied", "user chose Deny")
 		d.save()
@@ -759,28 +1008,81 @@ func (d *D) decide(a *Agent, allow, restore bool) {
 	}
 	a.RestoreOffer = false
 	a.Consent = "allowed"
+	delete(d.nags, appKey(a))
 	a.Interrupted = nil
 	a.event("allowed", "user chose Allow")
 	d.save()
 	d.wake(a.ID)
 }
 
-func (d *D) appDelete(a *Agent, wait time.Duration) (map[string]any, error) {
-	pd := &pendingDelete{ch: make(chan bool, 1)}
+// appDelete is an app asking to delete one of its Agents: the person confirms in a system dialog. The dialog is
+// held to the rules of the consent prompt (it is a system window an app can make appear): only for an app on
+// screen, one per app at a time, not straight back after refusals, and not re-shown in a loop.
+func (d *D) appDelete(cl *Caller, a *Agent, wait time.Duration) (map[string]any, error) {
+	if wait < 0 {
+		wait = 0
+	}
+	if wait > 10*time.Minute {
+		wait = 10 * time.Minute
+	}
+	if cl.Kind == "app" && !uidInFront(cl.UID) {
+		return nil, oe("not-in-foreground", "ask to delete while the app is on screen")
+	}
 	d.mu.Lock()
-	d.pending[a.ID] = pd
+	if left := d.nagLeft(a); left > 0 {
+		d.mu.Unlock()
+		return map[string]any{"deleted": false, "state": d.stateOf(a), "retryAfterMs": left}, nil
+	}
+	if d.dialogBusy(a) {
+		d.mu.Unlock()
+		return nil, oe("resource-limited", "another prompt of this app is waiting for an answer")
+	}
+	pd := d.pending[a.ID]
+	if pd == nil {
+		pd = &pendingDelete{done: make(chan struct{})}
+		d.pending[a.ID] = pd
+	}
+	show := now()-pd.shown >= promptAgain.Milliseconds()
+	if show {
+		pd.shown = now()
+	}
 	d.mu.Unlock()
-	if err := d.sys.notify(map[string]any{"evt": "confirm-delete", "agentId": a.ID, "pkg": a.Pkg, "appLabel": a.AppLabel, "agent": a.Name}); err != nil {
-		return nil, err
+	if show {
+		if err := d.sys.notify(map[string]any{"evt": "confirm-delete", "agentId": a.ID, "pkg": a.Pkg, "appLabel": a.AppLabel, "agent": a.Name}); err != nil {
+			d.mu.Lock()
+			if d.pending[a.ID] == pd {
+				delete(d.pending, a.ID)
+			}
+			d.mu.Unlock()
+			return nil, err
+		}
 	}
 	select {
-	case ok := <-pd.ch:
-		if !ok {
+	case <-pd.done:
+		if !pd.ok {
 			return map[string]any{"deleted": false, "state": d.stateOf(a)}, nil
 		}
 		return map[string]any{"deleted": true, "state": "deleted"}, nil
 	case <-time.After(wait):
+		// the dialog may still be open: its record stays until it is answered or promptLife has passed (dialogBusy)
 		return map[string]any{"deleted": false, "state": d.stateOf(a), "message": "waiting for the user's confirmation"}, nil
+	}
+}
+
+// deleteAnswered records the person's answer to a delete confirmation an app asked for, if there is one (d.mu
+// held). A confirmation the person opened themselves in Agent Runtime has no record and counts against nobody.
+func (d *D) deleteAnswered(a *Agent, ok bool) {
+	pd := d.pending[a.ID]
+	if pd == nil {
+		return
+	}
+	delete(d.pending, a.ID)
+	pd.ok = ok
+	close(pd.done)
+	if ok {
+		delete(d.nags, appKey(a))
+	} else {
+		d.refused(a)
 	}
 }
 

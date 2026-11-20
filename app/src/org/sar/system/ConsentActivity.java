@@ -24,9 +24,13 @@ import android.window.OnBackInvokedDispatcher;
  * Leaving without choosing (Back, Home, recents) counts as Don't allow: nothing is allocated.
  */
 public class ConsentActivity extends Activity {
-    /** Agents with a prompt on screen: a repeated request does not stack a second prompt. */
-    static final java.util.Set<String> showing = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private boolean decided, decidedHere;
+    /**
+     * The prompt open for each Agent. A repeated request replaces it with a fresh prompt on top (the earlier one may
+     * be behind the app that asked again, or left in the background by Home) instead of stacking a second one or
+     * showing nothing.
+     */
+    static final java.util.Map<String, ConsentActivity> open = new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean decided;
     private String agentId;
 
     @Override
@@ -35,7 +39,9 @@ public class ConsentActivity extends Activity {
         getWindow().setHideOverlayWindows(true);
         setFinishOnTouchOutside(false);
         agentId = getIntent().getStringExtra("agentId");
-        if (!showing.add(agentId)) { decided = true; finish(); return; }
+        if (agentId == null) { decided = true; finish(); return; }
+        ConsentActivity earlier = open.put(agentId, this);
+        if (earlier != null && earlier != this) earlier.closeUnanswered();
         String pkg = getIntent().getStringExtra("pkg");
         String label = getIntent().getStringExtra("appLabel");
         String agent = getIntent().getStringExtra("agent");
@@ -87,7 +93,6 @@ public class ConsentActivity extends Activity {
     private void decide(boolean allow, boolean restore) {
         if (decided) return;
         decided = true;
-        decidedHere = true;
         new Thread(() -> {
             try { Sard.op("sys.decide", "agentId", agentId, "allow", allow, "restore", restore); }
             catch (Exception e) { Log.w(SarApp.TAG, "decide: " + e); }
@@ -95,10 +100,16 @@ public class ConsentActivity extends Activity {
         finish();
     }
 
+    /** Closes this prompt without an answer: a newer prompt for the same Agent takes its place. */
+    private void closeUnanswered() {
+        decided = true;
+        finish();
+    }
+
     @Override
     protected void onDestroy() {
         if (!decided && isFinishing()) decide(false, false);
-        if (isFinishing() && agentId != null && decidedHere) showing.remove(agentId);
+        if (agentId != null) open.remove(agentId, this); // however this prompt ends, the Agent may be asked about again
         super.onDestroy();
     }
 }

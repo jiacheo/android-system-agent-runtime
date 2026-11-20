@@ -22,7 +22,10 @@ import (
 // holds INTERNET, a veth pair 10.88.<idx>.1 (host) / .2 (environment) is NATed out through the current
 // default network. Environments cannot reach each other (FORWARD drop between sar interfaces) or the phone's
 // own local services (INPUT drop from sar interfaces). The owning app reaches services inside its own
-// environment only through the contract (connect / expose), never through a shared loopback.
+// environment only through the contract (connect / expose), never through a shared loopback. Nothing on the phone
+// sends into an environment either (OUTPUT drop to sar interfaces, except the ICMP errors a router owes its
+// clients). Environments are IPv4 only: IPv6 is off on both ends of every pair and dropped on sar interfaces, so
+// the link-local addresses the kernel would otherwise give them open no second path around these rules.
 
 const sarNet = "10.88.0.0/16"
 
@@ -31,14 +34,115 @@ func ipt(args ...string) error {
 	return err
 }
 
+func ip6t(args ...string) error {
+	_, err := run(10*time.Second, append([]string{"/system/bin/ip6tables", "-w"}, args...)...)
+	return err
+}
+
+// netGuards are the jumps from the built-in chains into sard's own. keepNetGuards puts back any that something else
+// on the device removed (netd rebuilding its rules when tethering or a firewall mode changes), and forwarding with
+// them; housekeeping calls it, so isolation does not depend on nobody touching the tables after boot.
+var netGuards = []struct {
+	v6    bool
+	table string
+	chain string
+	jump  string
+}{
+	{false, "filter", "FORWARD", "sar_fwd"}, {false, "filter", "INPUT", "sar_in"}, {false, "filter", "OUTPUT", "sar_out"},
+	{false, "nat", "POSTROUTING", "sar_nat"},
+	{true, "filter", "FORWARD", "sar6"}, {true, "filter", "INPUT", "sar6"}, {true, "filter", "OUTPUT", "sar6"},
+}
+
+func keepNetGuards() {
+	if b, _ := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); strings.TrimSpace(string(b)) != "1" {
+		os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644)
+	}
+	// sard's own chains still hold their rules (a firewall tool that flushed everything leaves the jumps and
+	// empties the chains): the last rule of each is the test
+	if ipt("-C", "sar_fwd", "-i", "sarh+", "-j", "ACCEPT") != nil || ipt("-C", "sar_in", "-i", "sarh+", "-j", "DROP") != nil ||
+		ipt("-C", "sar_out", "-o", "sarh+", "-j", "DROP") != nil || ip6t("-C", "sar6", "-o", "sarh+", "-j", "DROP") != nil ||
+		ipt("-t", "nat", "-C", "sar_nat", "-s", sarNet, "!", "-d", sarNet, "-j", "MASQUERADE") != nil {
+		logf("network guards: sard's chains were changed; writing them again")
+		fillNetChains()
+	}
+	// The jump from each built-in chain is its first rule. A rule something else put in front of it (an ACCEPT in
+	// INPUT or FORWARD) would be read first, so a jump found anywhere else is moved back to the top.
+	for _, g := range netGuards {
+		bin, f := "/system/bin/iptables", ipt
+		if g.v6 {
+			bin, f = "/system/bin/ip6tables", ip6t
+		}
+		out, err := run(10*time.Second, bin, "-w", "-t", g.table, "-S", g.chain)
+		if err != nil {
+			continue
+		}
+		at := guardPositions(out, g.chain, g.jump)
+		if len(at) == 1 && at[0] == 1 {
+			continue
+		}
+		// first put the jump on top, then remove the copies below it (from the bottom, so the numbers hold):
+		// the chain is never without it
+		shift := 0
+		if len(at) == 0 || at[0] != 1 {
+			if err := f("-t", g.table, "-I", g.chain, "1", "-j", g.jump); err != nil {
+				logf("network guard %s -> %s: %v", g.chain, g.jump, err)
+				continue
+			}
+			shift = 1
+			logf("network guard %s -> %s put back at the top", g.chain, g.jump)
+		}
+		for i := len(at) - 1; i >= 0; i-- {
+			if n := at[i] + shift; n > 1 {
+				f("-t", g.table, "-D", g.chain, strconv.Itoa(n))
+			}
+		}
+	}
+}
+
+// guardPositions gives the rule numbers (1 is the first rule) at which chain jumps to jump, from `iptables -S`.
+func guardPositions(listing, chain, jump string) []int {
+	var at []int
+	n := 0
+	for _, l := range strings.Split(listing, "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.HasPrefix(l, "-A "+chain+" ") {
+			continue
+		}
+		n++
+		if l == "-A "+chain+" -j "+jump {
+			at = append(at, n)
+		}
+	}
+	return at
+}
+
 func setupGlobalNet() error {
 	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644)
-	for _, c := range [][]string{{"-N", "sar_fwd"}, {"-N", "sar_in"}, {"-t", "nat", "-N", "sar_nat"}} {
+	fillNetChains()
+	keepNetGuards()
+	return setupGlobalRoutes()
+}
+
+// fillNetChains (re)writes sard's own chains.
+func fillNetChains() {
+	for _, c := range [][]string{{"-N", "sar_fwd"}, {"-N", "sar_in"}, {"-N", "sar_out"}, {"-t", "nat", "-N", "sar_nat"}} {
 		ipt(c...)
 	}
 	ipt("-F", "sar_fwd")
 	ipt("-F", "sar_in")
+	ipt("-F", "sar_out")
 	ipt("-t", "nat", "-F", "sar_nat")
+	// this phone -> an environment: never. Apps reach their own environment through the contract, which enters its
+	// network namespace; a packet routed to 10.88.x.2 would come from any app on the phone. The phone still owes
+	// environments the ICMP errors of the router it is for them (path MTU, unreachable).
+	ipt("-A", "sar_out", "-o", "sarh+", "-p", "icmp", "--icmp-type", "destination-unreachable", "-j", "ACCEPT")
+	ipt("-A", "sar_out", "-o", "sarh+", "-p", "icmp", "--icmp-type", "time-exceeded", "-j", "ACCEPT")
+	ipt("-A", "sar_out", "-o", "sarh+", "-j", "DROP")
+	// IPv6 on environment interfaces: none, in any direction
+	ip6t("-N", "sar6")
+	ip6t("-F", "sar6")
+	ip6t("-A", "sar6", "-i", "sarh+", "-j", "DROP")
+	ip6t("-A", "sar6", "-o", "sarh+", "-j", "DROP")
 	// environment <-> environment: never
 	ipt("-A", "sar_fwd", "-s", sarNet, "-d", sarNet, "-j", "DROP")
 	ipt("-A", "sar_fwd", "-o", "sarh+", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT")
@@ -48,15 +152,9 @@ func setupGlobalNet() error {
 	// environment -> this phone's own addresses and services: never
 	ipt("-A", "sar_in", "-i", "sarh+", "-j", "DROP")
 	ipt("-t", "nat", "-A", "sar_nat", "-s", sarNet, "!", "-d", sarNet, "-j", "MASQUERADE")
-	if ipt("-C", "FORWARD", "-j", "sar_fwd") != nil {
-		ipt("-I", "FORWARD", "1", "-j", "sar_fwd")
-	}
-	if ipt("-C", "INPUT", "-j", "sar_in") != nil {
-		ipt("-I", "INPUT", "1", "-j", "sar_in")
-	}
-	if ipt("-t", "nat", "-C", "POSTROUTING", "-j", "sar_nat") != nil {
-		ipt("-t", "nat", "-I", "POSTROUTING", "1", "-j", "sar_nat")
-	}
+}
+
+func setupGlobalRoutes() error {
 	// Android routes by policy rules; send replies to environments through main (connected routes). Outbound
 	// traffic follows each environment's app (routeEnvs). Rules of earlier runtimes are removed first.
 	run(5*time.Second, "/system/bin/ip", "rule", "del", "pref", "17998")
@@ -275,11 +373,28 @@ func routeEnvs(as []*Agent) {
 			want = append(want, fmt.Sprintf("%d %s", mirrorPrefBase+i, act))
 		}
 		if have := envRuleSet(rules, subnet); strings.Join(want, "|") != strings.Join(have, "|") {
+			// New rules go in before old ones come out, and a rule that stays is not touched: there is no
+			// moment in which the environment has no rules and falls through to the default network (past a
+			// VPN its app must use, or a "prohibit" that blocks the app).
+			keep := map[string]int{}
 			for _, r := range have {
-				ipRule("del", subnet, r)
+				keep[r]++
 			}
+			var add []string
 			for _, r := range want {
+				if keep[r] > 0 {
+					keep[r]--
+				} else {
+					add = append(add, r)
+				}
+			}
+			for _, r := range add {
 				ipRule("add", subnet, r)
+			}
+			for r, n := range keep {
+				for ; n > 0; n-- {
+					ipRule("del", subnet, r)
+				}
 			}
 			logf("env %s routes like uid %d: %s", a.ID, uid, strings.Join(actions, ", "))
 		}
@@ -326,12 +441,30 @@ func envNetUp(a *Agent, pid int) error {
 	if _, err := run(5*time.Second, "/system/bin/ip", "link", "add", h, "type", "veth", "peer", "name", p); err != nil {
 		return err
 	}
+	// No IPv6 on the pair. On the phone's end before it comes up; in the environment through the namespace's default
+	// (set before the interface arrives: an interface takes it when it is registered there) and again on eth0. The
+	// environment's loopback keeps ::1. The Agent cannot turn it back on: these files are root's.
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+h+"/disable_ipv6", []byte("1"), 0644); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("disable IPv6 on %s: %v", h, err)
+	}
+	if err := inNetns(pid, func() error {
+		err := os.WriteFile("/proc/sys/net/ipv6/conf/default/disable_ipv6", []byte("1"), 0644)
+		if os.IsNotExist(err) {
+			return nil // a kernel without IPv6
+		}
+		return err
+	}); err != nil {
+		return fmt.Errorf("disable IPv6 in the environment: %v", err)
+	}
 	if _, err := run(5*time.Second, "/system/bin/ip", "link", "set", p, "netns", strconv.Itoa(pid)); err != nil {
 		return err
 	}
 	run(5*time.Second, "/system/bin/ip", "addr", "add", fmt.Sprintf("10.88.%d.1/30", a.Idx), "dev", h)
 	run(5*time.Second, "/system/bin/ip", "link", "set", h, "up")
 	nsIP(pid, "link", "set", p, "name", "eth0")
+	inNetns(pid, func() error {
+		return os.WriteFile("/proc/sys/net/ipv6/conf/eth0/disable_ipv6", []byte("1"), 0644)
+	})
 	nsIP(pid, "addr", "add", fmt.Sprintf("10.88.%d.2/30", a.Idx), "dev", "eth0")
 	nsIP(pid, "link", "set", "eth0", "up")
 	if err := nsIP(pid, "route", "add", "default", "via", fmt.Sprintf("10.88.%d.1", a.Idx)); err != nil {
@@ -359,8 +492,7 @@ func inNetns(pid int, fn func() error) error {
 			return
 		}
 		defer f.Close()
-		const SYS_SETNS = 268 // arm64
-		if _, _, e := syscall.RawSyscall(SYS_SETNS, f.Fd(), syscall.CLONE_NEWNET, 0); e != 0 {
+		if _, _, e := syscall.RawSyscall(syscall.SYS_SETNS, f.Fd(), syscall.CLONE_NEWNET, 0); e != 0 {
 			done <- e
 			return
 		}
@@ -459,6 +591,16 @@ func (e *Env) expose(c *Conn, req Req) error {
 	if err != nil {
 		return oe("failed", "listen %d: %v", port, err)
 	}
+	// The app offers this port to its Agent. The browser shares the environment's loopback, and a web page it
+	// opens could otherwise talk to the app's service too (a form post, a WebSocket, DNS rebinding): connections
+	// from the graphical session's user to this port are refused, unless the app says the browser may use it.
+	guard := !req.boolean("browser")
+	if guard {
+		if err := exposeGuard(pid, "-I", port, e.a.guiUID()); err != nil {
+			ln.Close()
+			return oe("failed", "protect port %d: %v", port, err)
+		}
+	}
 	x := &exposeRec{ln: ln, ctl: c, pending: map[int]net.Conn{}}
 	e.mu.Lock()
 	e.exposes[port] = x
@@ -497,7 +639,19 @@ func (e *Env) expose(c *Conn, req Req) error {
 		delete(e.exposes, port)
 	}
 	e.mu.Unlock()
+	if guard {
+		exposeGuard(pid, "-D", port, e.a.guiUID())
+	}
 	return errRaw
+}
+
+// exposeGuard adds (-I) or removes (-D), inside the environment's network namespace, the rule that refuses loopback
+// connections to port from the graphical session's user.
+func exposeGuard(pid int, verb string, port, guiUID int) error {
+	return inNetns(pid, func() error {
+		return ipt(verb, "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", strconv.Itoa(port),
+			"-m", "owner", "--uid-owner", strconv.Itoa(guiUID), "-j", "REJECT", "--reject-with", "tcp-reset")
+	})
 }
 
 func (e *Env) accept(c *Conn, req Req) error {

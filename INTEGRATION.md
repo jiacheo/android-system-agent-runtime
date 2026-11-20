@@ -20,7 +20,7 @@ after one system consent prompt, and keeps the person in control from **Settings
 | Namespace helper | `native/sar-exec.c` (NDK, static) | `/system/bin/sar-exec` (`sard_exec`) |
 | System UI | `app/` (Java, framework only) | `/system/app/SarSystem/SarSystem.apk`, **platform-signed**, `sharedUserId=android.uid.system`, persistent |
 | SELinux | `sepolicy/product_sepolicy.cil`, `sepolicy/product_file_contexts` (image patching) or `aosp/sepolicy/` (source tree) | product or system_ext policy |
-| Base userland | `base/build-base.sh` → `sar-base.img` (ext4, label `sarbase`, ~2 GB: Debian 13, Node 22, Chromium, fonts) | a read-only `sar_base` logical partition, or `/system/sar/sar-base.img` |
+| Base userland | `base/build-base.sh` → `sar-base.img` (ext4, label `sarbase`, ~2 GB: Debian 13, Node 22, Chromium, fonts) | a read-only `sar_base` partition (`/dev/block/by-name/sar_base` or `/dev/block/mapper/sar_base`; on an A/B device the name with the booted slot's suffix, `sar_base_a` / `sar_base_b`, is tried first), or `/system/sar/sar-base.img`. `sard` takes the base only from these places (and, for the root module, its own root-only file in `/data/sar`): it never searches removable or attached storage, because programs in the base run in every environment and the browser's sandbox helper in it runs set-user-ID root. Protect the partition with Verified Boot like the rest of the system |
 | Client SDK | `sdk/java/org/sar/client/AgentRuntime.java` | copied into apps; not part of the ROM |
 
 ## Requirements
@@ -57,9 +57,12 @@ to adapt it to your tree.
 - **Sign `SarSystem` with your platform key.** It runs as the system UID; `sard` trusts it as the system UI because
   of that. Do not ship it signed with the AOSP test key.
 - **Reserve the environment UID block.** Each Agent environment uses two Linux UIDs from Android's OEM-reserved
-  system AID block, by default `5000 + 2n` (`persist.sar.uid_base`, accepted range 2900–9499). If your vendor AIDs
-  (`config.fs`) use 5000–5999, move SAR's block or reserve it. System UIDs are why netd's eBPF firewall
-  (Doze, standby, Android 15's background chain) does not cut Agent traffic.
+  system AID block, by default `5000 + 2n` (`persist.sar.uid_base`, accepted range 5000–9490; a value outside it is
+  ignored and logged). If your vendor AIDs (`config.fs`) use 5000–5999, move SAR's block or reserve it. An
+  environment is isolated from the rest of the device by its UIDs alone: an Agent that shared a UID with one of
+  your daemons could signal and trace it. `sard` refuses an environment whose UIDs a running process already uses,
+  but it cannot know about a UID you reserved for something that is not running. System UIDs are why netd's eBPF
+  firewall (Doze, standby, Android 15's background chain) does not cut Agent traffic.
 
 ## Before you ship
 
@@ -101,7 +104,7 @@ not applied to Agents. Details: "Network" and "Deviations and residual risks" in
 
 ## Verify your build
 
-The acceptance suite (`test/acceptance.py`, 32 scenarios, 175 checks) drives a device over adb with probe apps
+The acceptance suite (`test/acceptance.py`, 33 scenarios, 194 checks) drives a device over adb with probe apps
 and real taps on the system UI. It needs `adb root` (userdebug) and does not touch personal data, but it installs
 test apps, creates Agents, changes the lock-screen PIN, toggles airplane mode and reboots: **run it only on a test
 device**. `test/clean-run.sh` runs it on an emulator from a factory reset. For each Android version you support,

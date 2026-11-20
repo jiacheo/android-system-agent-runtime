@@ -27,9 +27,15 @@ type SysChannel struct {
 	mu      sync.Mutex
 	c       *Conn
 	rid     int
-	waiting map[int]chan map[string]any
+	waiting map[int]sysWait
 	cache   map[int]cachedApp
 	ready   chan struct{}
+}
+
+// sysWait is a request sent to the system app on connection c and not answered yet.
+type sysWait struct {
+	ch chan map[string]any
+	c  *Conn
 }
 
 type cachedApp struct {
@@ -38,7 +44,7 @@ type cachedApp struct {
 }
 
 func newSysChannel() *SysChannel {
-	return &SysChannel{waiting: map[int]chan map[string]any{}, cache: map[int]cachedApp{}, ready: make(chan struct{})}
+	return &SysChannel{waiting: map[int]sysWait{}, cache: map[int]cachedApp{}, ready: make(chan struct{})}
 }
 
 func (s *SysChannel) attach(c *Conn) {
@@ -66,17 +72,26 @@ func (s *SysChannel) attach(c *Conn) {
 		}
 		rid, _ := m["rid"].(float64)
 		s.mu.Lock()
-		ch := s.waiting[int(rid)]
-		delete(s.waiting, int(rid))
+		w, ok := s.waiting[int(rid)]
+		if ok && w.c == c {
+			delete(s.waiting, int(rid))
+		}
 		s.mu.Unlock()
-		if ch != nil {
-			ch <- m
+		if ok && w.c == c {
+			w.ch <- m
 		}
 	}
 	s.mu.Lock()
 	if s.c == c {
 		s.c = nil
 		s.ready = make(chan struct{})
+	}
+	// requests sent on this connection will never be answered: end them now instead of at their timeouts
+	for rid, w := range s.waiting {
+		if w.c == c {
+			delete(s.waiting, rid)
+			w.ch <- map[string]any{"error": "the system runtime UI went away"}
+		}
 	}
 	s.mu.Unlock()
 	logf("system UI detached")
@@ -111,10 +126,13 @@ func (s *SysChannel) call(req map[string]any, timeout time.Duration) (map[string
 	s.rid++
 	rid := s.rid
 	ch := make(chan map[string]any, 1)
-	s.waiting[rid] = ch
+	s.waiting[rid] = sysWait{ch, c}
 	s.mu.Unlock()
 	req["rid"] = rid
 	if err := c.send(req); err != nil {
+		s.mu.Lock()
+		delete(s.waiting, rid)
+		s.mu.Unlock()
 		return nil, oe("unavailable", "system UI: %v", err)
 	}
 	select {
@@ -225,6 +243,15 @@ func (d *D) handleSys(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 	}
 	switch op {
 	case "sys.decide":
+		// The answer to a prompt counts only while the request it answers is open. A prompt that is closed late (it
+		// was left behind another window, or shown twice) must not turn an Agent the person has since allowed, or
+		// revoked, into something else.
+		d.mu.Lock()
+		open := a.Consent == "pending"
+		d.mu.Unlock()
+		if !open {
+			return map[string]any{"state": d.stateOf(a), "ignored": true}, nil
+		}
 		d.decide(a, req.boolean("allow"), req.boolean("restore"))
 		d.sys.broadcast(map[string]any{"evt": "changed", "agentId": a.ID})
 		return map[string]any{"state": d.stateOf(a)}, nil
@@ -249,19 +276,13 @@ func (d *D) handleSys(cl *Caller, c *Conn, req Req) (map[string]any, error) {
 	case "sys.delete":
 		if !req.boolean("confirmed") {
 			d.mu.Lock()
-			if pd := d.pending[a.ID]; pd != nil {
-				pd.ch <- false
-				delete(d.pending, a.ID)
-			}
+			d.deleteAnswered(a, false)
 			d.mu.Unlock()
 			return nil, oe("bad-request", "deletion needs the user's explicit confirmation")
 		}
 		d.deleteEnv(a)
 		d.mu.Lock()
-		if pd := d.pending[a.ID]; pd != nil {
-			pd.ch <- true
-			delete(d.pending, a.ID)
-		}
+		d.deleteAnswered(a, true)
 		d.mu.Unlock()
 		return map[string]any{"state": "deleted"}, nil
 	case "sys.takeover", "sys.handback":
@@ -565,6 +586,7 @@ func (d *D) netUpAgents() []*Agent {
 func (d *D) housekeeping() {
 	t := time.NewTicker(15 * time.Second)
 	for range t.C {
+		keepNetGuards()
 		routeEnvs(d.netUpAgents()) // fallback; the system app reports network changes as they happen
 		d.powerPolicy()
 		d.mu.Lock()
@@ -660,7 +682,6 @@ func updateWakelock() {
 		}
 	}
 	wlMu.Lock()
-	defer wlMu.Unlock()
 	if busy && !wlHeld {
 		os.WriteFile("/sys/power/wake_lock", []byte("sard"), 0644)
 		wlHeld = true
@@ -670,6 +691,8 @@ func updateWakelock() {
 		wlHeld = false
 		logf("wake lock released: idle")
 	}
+	wlMu.Unlock()
+	// told to the system UI outside the lock: a UI that is slow to read must not hold up the next caller
 	if d.sys != nil {
 		n := 0
 		for _, e := range envs {
@@ -682,6 +705,29 @@ func updateWakelock() {
 }
 
 // ---- base image (read-only partition labelled "sarbase") ----
+
+// claimBaseImage makes the image file in sard's data directory root's alone before it is used. The module installer
+// moves it there from /data/local/tmp, where adb's shell user created it; left as it was, that user could rewrite
+// the base (and the set-user-ID helper in it) at any time. A link or anything that is not a regular file is refused.
+func claimBaseImage(img string) bool {
+	fd, err := syscall.Open(img, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		logf("base: %s is not a regular file; not used", img)
+		return false
+	}
+	if st.Uid != 0 || st.Mode&0077 != 0 {
+		logf("base: %s was owned by uid %d with mode %o; now root only", img, st.Uid, st.Mode&0777)
+		if syscall.Fchown(fd, 0, 0) != nil || syscall.Fchmod(fd, 0600) != nil {
+			return false
+		}
+	}
+	return true
+}
 
 type BaseInfo struct {
 	Mount   string `json:"mount"`
@@ -706,20 +752,35 @@ func ext4Label(dev string) string {
 	return strings.TrimRight(string(b[1024+120:1024+136]), "\x00")
 }
 
+// slotOK tells whether s is a boot slot suffix ("_a", "_b").
+func slotOK(s string) bool {
+	return len(s) == 2 && s[0] == '_' && s[1] >= 'a' && s[1] <= 'z'
+}
+
+// findBase mounts the base image. Programs in it run inside every environment, and the browser's sandbox helper in
+// it runs set-user-ID root, so it is taken only from places the system itself controls, in this order: the device's
+// own sar_base partition, an image file in the system image, the image file in sard's root-only data directory
+// (root-module install). A removable or attached disk is never searched: a USB stick or SD card carrying an ext4
+// file system labelled "sarbase" would otherwise become the base. The one exception is the Android emulator, whose
+// virtual disks belong to whoever started it and which has no other way to attach the partition.
 func findBase() *BaseInfo {
 	mnt := filepath.Join(dataDir, "base")
 	os.MkdirAll(mnt, 0755)
 	dev := ""
 	if !isMounted(mnt) {
-		cands := []string{}
-		blocks, _ := os.ReadDir("/sys/block")
-		for _, b := range blocks {
-			n := b.Name()
-			if strings.HasPrefix(n, "vd") || strings.HasPrefix(n, "sd") || strings.HasPrefix(n, "mmcblk") {
-				cands = append(cands, "/dev/block/"+n)
+		cands := []string{"/dev/block/by-name/sar_base", "/dev/block/mapper/sar_base"}
+		// on an A/B device the partition carries the slot it was booted from (sar_base_a, sar_base_b)
+		if slot := sysprop("ro.boot.slot_suffix", ""); slotOK(slot) {
+			cands = append([]string{"/dev/block/by-name/sar_base" + slot, "/dev/block/mapper/sar_base" + slot}, cands...)
+		}
+		if sysprop("ro.boot.qemu", "") == "1" || sysprop("ro.kernel.qemu", "") == "1" {
+			blocks, _ := os.ReadDir("/sys/block")
+			for _, b := range blocks {
+				if n := b.Name(); strings.HasPrefix(n, "vd") {
+					cands = append(cands, "/dev/block/"+n)
+				}
 			}
 		}
-		cands = append(cands, "/dev/block/by-name/sar_base")
 		for _, c := range cands {
 			if ext4Label(c) == "sarbase" {
 				dev = c
@@ -732,11 +793,13 @@ func findBase() *BaseInfo {
 			if dev != "" {
 				break
 			}
-			if _, err := os.Stat(img); err != nil {
-				continue
-			}
 			if strings.HasPrefix(img, dataDir) {
+				if !claimBaseImage(img) {
+					continue
+				}
 				label(img)
+			} else if _, err := os.Stat(img); err != nil {
+				continue
 			}
 			if out, err := run(10*time.Second, "/system/bin/losetup", "-r", "-f", "--show", img); err == nil {
 				dev = strings.TrimSpace(out)
@@ -752,6 +815,10 @@ func findBase() *BaseInfo {
 				return nil
 			}
 		}
+	}
+	// a bad uid_base is ignored (registry.go); say so where the integrator will look
+	if v := sysprop("persist.sar.uid_base", ""); v != "" && v != strconv.Itoa(uidBase()) {
+		logf("persist.sar.uid_base=%s is outside 5000..9490 and is ignored; environments use %d+2n", v, uidBase())
 	}
 	info := &BaseInfo{Mount: mnt, Device: dev}
 	if b, err := os.ReadFile(filepath.Join(mnt, "etc/sar-base-release")); err == nil {

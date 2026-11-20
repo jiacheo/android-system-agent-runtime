@@ -68,7 +68,7 @@ class Ag:
 
     def titles(self):
         r = self.call("gui.windows", timeout=60)
-        return [w.get("title", "") for w in r.get("windows", [])] if r.get("ok") else []
+        return [w.get("title", "") for w in (r.get("windows") or [])] if r.get("ok") else []
 
     def wait_title(self, pattern, timeout=40):
         end = time.time() + timeout
@@ -686,6 +686,11 @@ def a_rev():
     t_refused = time.time() - t0
     home()
     rec = ag.rec
+    for _ in range(12):  # the record of the stop is written once everything has stopped (the bound is 5 s)
+        if any(e["kind"] == "revoked" for e in rec["events"]):
+            break
+        time.sleep(0.5)
+        rec = ag.rec
     evt = [e for e in rec["events"] if e["kind"] == "revoked"]
     ev(S, "revoke-event", evt)
     R.check(S, "revoked from the system management view", ok and rec["consent"] == "revoked")
@@ -943,6 +948,9 @@ def a_gui_takeover():
     r = ag.call("gui.input", action="click", x=10, y=10)
     R.check(S, "takeover is exclusive: Agent input refused", r.get("error") == "user-controlled" and st["state"] == "user-controlled", r.get("message", ""))
     R.check(S, "who has control is shown", any("You’re in control" in t for t in s.screen_texts()))
+    rc, rw, rs = ag.call("gui.capture"), ag.call("gui.windows"), ag.call("gui.stop")
+    R.check(S, "the Agent cannot watch or end the session while the person is in control",
+            [x.get("error") for x in (rc, rw, rs)] == ["user-controlled"] * 3, "%s / %s / %s" % (rc.get("error") or rc.get("ok"), rw.get("error") or rw.get("ok"), rs.get("error") or rs.get("ok")))
     secret = "hunter2-%d" % int(time.time())
     hit = s.find_text("Type into the page", pkg="org.sar.system") or s.find_text("", pkg="org.sar.system")
     nodes = [n for n in s.ui_dump().iter("node") if n.get("class") == "android.widget.EditText"]
@@ -950,10 +958,11 @@ def a_gui_takeover():
     s.sh("input tap %d %d" % ((x1 + x2) // 2, (y1 + y2) // 2))
     s.sh("input text %s" % secret)
     s.tap_text("Send", pkg="org.sar.system")
-    t = ag.wait_title(r"^cjk:" + re.escape(secret), 20)  # the title follows the text as it arrives: wait for all of it
-    R.check(S, "the person's input reached the page", t and secret in t, "%s / %s" % (t, ag.titles()))
+    time.sleep(6)  # the text is typed key by key; the Agent cannot look until hand-back
     s.tap_text("Hand back", pkg="org.sar.system")
     time.sleep(2)
+    t = ag.wait_title(r"^cjk:" + re.escape(secret), 20)  # the title follows the text as it arrives: wait for all of it
+    R.check(S, "the person's input reached the page", t and secret in t, "%s / %s" % (t, ag.titles()))
     r2 = ag.call("gui.input", action="key", keys="ctrl+a")
     R.check(S, "after hand-back the Agent may resume", r2.get("ok") is True)
     home()
@@ -961,6 +970,227 @@ def a_gui_takeover():
     # of the shell commands the harness runs ("input text <secret>" is how the test plays the person typing).
     logs = s.sh("cat /data/sar/sard.log; cat /data/sar/mnt/*/logs/*.log 2>/dev/null; logcat -d 2>/dev/null | grep -v SARPROBE | grep -v -E ' adbd +: adbd service requested'")
     R.check(S, "secret not in runtime logs, task logs or system log", secret not in logs)
+
+
+def sys_call(req):
+    """A system operation sent as root on the device (root is a system caller)."""
+    out = s.sh("SAR_SOCK=/dev/socket/sard /system/bin/sard cli call '%s'" % json.dumps(req))
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {"ok": False, "raw": out}
+
+
+def a_sec():
+    """Attacks an Agent, a page in its browser, or another app could try against the runtime itself."""
+    S = "A-SEC"
+    ag = Ag("org.sar.probe.a", "main")
+    allowed(ag)
+    ensure_site(ag)
+    gui_ready(ag, "about:blank")
+    rec = ag.rec
+    aid, idx = rec["id"], rec["idx"]
+
+    # --- the Agent's words never become commands or browser switches
+    ag.sh("rm -f ~/pwned-*")
+    r = ag.call("gui.input", action="key", keys="Return exec /usr/bin/touch /home/agent/pwned-key")
+    r2 = ag.call("gui.input", action="key", keys="ctrl+l")
+    time.sleep(1)
+    R.check(S, "key names cannot carry a second command", r.get("error") == "bad-request" and r2.get("ok") is True and "pwned" not in ag.out("ls ~"),
+            "%s / %s" % (r.get("error"), r2.get("ok")))
+    bad = ["--remote-debugging-port=9222", "--no-sandbox", "--load-extension=/home/agent/x", "chrome://version", "javascript:alert(1)", "file:///etc/passwd"]
+    errs = [ag.call("gui.open", url=u).get("error") for u in bad]
+    R.check(S, "gui.open takes web addresses only", all(e == "bad-request" for e in errs), str(errs))
+    ag.ok("gui.stop")
+    r = ag.call("gui.start", timeout=180, url="--remote-debugging-port=9222")
+    cdp = ag.out("curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:9222/json/version || true").strip()
+    R.check(S, "gui.start refuses a switch as its address", r.get("error") == "bad-request" and cdp in ("000", ""), "%s / devtools port answered %s" % (r.get("error"), cdp))
+    gui_ready(ag, "http://127.0.0.1:8000/cjk.html")
+
+    # --- set-user-ID takes effect for one file only: the browser's sandbox helper, in the graphical view
+    gpid = s.sh("pgrep -f 'anchor --kind gui.*%s' | head -1" % aid).strip()
+    mounts = [l.split() for l in s.sh("cat /proc/%s/mounts" % gpid).splitlines()] if gpid else []
+    rootm = [m for m in mounts if len(m) > 3 and m[1] == "/"]
+    sbm = [m for m in mounts if len(m) > 3 and m[1] == "/usr/lib/chromium/chrome-sandbox"]
+    st = ag.ok("gui.status")["gui"]
+    R.check(S, "graphical view is nosuid except the sandbox helper, and the sandboxed browser runs",
+            bool(rootm) and all("nosuid" in m[3].split(",") for m in rootm) and bool(sbm) and "nosuid" not in sbm[-1][3].split(",")
+            and st["state"] == "running" and st["browserAlive"],
+            "/ %s; helper %s; browser %s" % (rootm[-1][3] if rootm else "?", sbm[-1][3] if sbm else "not bound", st["state"]))
+
+    # --- a port the app exposes is for the Agent, not for pages in its browser
+    page = "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>phone-service</title>ok"
+    s.probe("org.sar.probe.a", {"agent": "main", "port": 9450, "reply": page}, mode="expose", wait=False)
+    time.sleep(4)
+    from_agent = ag.out("curl -s -m 5 http://127.0.0.1:9450/ || true")
+    ag.ok("gui.open", url="http://127.0.0.1:9450/")
+    t = ag.wait_title(r"phone-service", 8)
+    R.check(S, "an exposed port answers the Agent but not its browser", "phone-service" in from_agent and t is None, "agent got %r; browser title %r" % (from_agent[-40:], t))
+
+    # --- interactive sessions are bounded, and their terminal is the environment's own
+    sids, last = [], {}
+    for i in range(17):
+        last = ag.call("session.open", name="cap-%d" % i)
+        if last.get("ok"):
+            sids.append(last["sessionId"])
+    data = ""
+    if sids:
+        ag.ok("session.write", sessionId=sids[0], data="tty\n")
+        data = ag.ok("session.read", sessionId=sids[0], since=0, waitMs=3000)["data"]
+    R.check(S, "sessions are bounded and use the environment's own terminals", 0 < len(sids) <= 16 and last.get("error") == "resource-limited" and "/dev/pts/" in data,
+            "%d opened, then %s; tty %r" % (len(sids), last.get("error"), data[-30:]))
+    for sid in sids:
+        ag.call("session.close", sessionId=sid)
+
+    # --- no IPv6 on the environment's link, and the phone cannot send into an environment
+    v6 = ag.out("cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6; grep -c eth0 /proc/net/if_inet6 || true").split()
+    h6 = s.sh("cat /proc/sys/net/ipv6/conf/sarh%d/disable_ipv6; grep -c sarh%d /proc/net/if_inet6" % (idx, idx)).split()
+    R.check(S, "no IPv6 on the environment's link, at either end", v6 == ["1", "0"] and h6 == ["1", "0"], "environment %s, phone %s" % (v6, h6))
+    listener = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',9124))\ns.settimeout(9)\n"
+                "try:\n d,_=s.recvfrom(64)\nexcept Exception:\n d=b'nothing'\nopen('/home/agent/udp-got','wb').write(d)\n")
+    ag.sh("rm -f ~/udp-got")
+    ag.ok("task.start", name="udp-listen", key="udp-listen-%d" % int(time.time()), argv=["python3", "-c", listener])
+    time.sleep(2)
+    s.sh("for i in 1 2 3; do echo from-phone | timeout 2 nc -u 10.88.%d.2 9124; done" % idx, timeout=60)
+    time.sleep(9)
+    got = ag.out("cat ~/udp-got 2>/dev/null").strip()
+    R.check(S, "the phone cannot send into an environment", got == "nothing", got)
+
+    # --- a link the Agent plants where sard expects a directory is not followed
+    s.sh("rm -rf /data/local/tmp/sar-victim; mkdir /data/local/tmp/sar-victim; chown 0:0 /data/local/tmp/sar-victim; chmod 700 /data/local/tmp/sar-victim")
+    ag.sh("rm -rf ~/Downloads && ln -s /data/local/tmp/sar-victim ~/Downloads")
+    sys_call({"op": "sys.revoke", "agentId": aid})
+    sys_call({"op": "sys.allow", "agentId": aid})
+    ag.ok("exec", cmd="true", timeout=180)  # the environment comes up again: sard prepares the volume as root
+    victim = s.sh("stat -c '%u:%g:%a' /data/local/tmp/sar-victim").strip()
+    dl = s.sh("stat -c '%%F:%%u' /data/sar/mnt/%s/home/Downloads" % aid).strip()
+    R.check(S, "sard does not follow a planted link", victim == "0:0:700" and dl == "directory:%d" % env_uid(rec), "target %s; Downloads %s" % (victim, dl))
+    s.sh("rm -rf /data/local/tmp/sar-victim")
+
+    # --- the browser shows the Agent's files and nothing else of the system: no link followed, no other file address
+    gui_ready(ag, "about:blank")
+    ag.sh("mkdir -p ~/sec && printf '<title>real-page</title>real' > ~/sec/real.html && printf '<title>linked-page</title>linked' > ~/sec/target.html"
+          " && ln -sf target.html ~/sec/link.html && ln -sfn /home/agent/sec ~/secdir && cp /usr/share/chromium/initial_bookmarks.html ~/sec/bm.html")
+
+    def typed(url, pattern, wait=6):
+        ag.ok("gui.input", action="key", keys="ctrl+l")
+        ag.ok("gui.input", action="type", text=url)
+        ag.ok("gui.input", action="key", keys="Return")
+        return ag.wait_title(pattern, wait)
+    ag.ok("gui.open", url="file:///home/agent/sec/real.html")
+    t_real = ag.wait_title(r"^real-page", 10)
+    ag.ok("gui.open", url="file:///home/agent/sec/link.html")
+    t_link = ag.wait_title(r"^linked-page", 5)
+    ag.ok("gui.open", url="file:///home/agent/secdir/target.html")
+    t_dir = ag.wait_title(r"^linked-page", 5)
+    t_copy = typed("file:///home/agent/sec/bm.html", r"^Bookmarks", 10)       # the same page, inside the home: shown
+    t_base = typed("file:///usr/share/chromium/initial_bookmarks.html", r"^Bookmarks")  # outside it: refused
+    e_tmp = ag.call("gui.open", url="file:///tmp/x.html").get("error")
+    R.check(S, "the browser follows no link in the Agent's files and opens no file outside its home",
+            bool(t_real) and t_link is None and t_dir is None and bool(t_copy) and t_base is None and e_tmp == "bad-request",
+            "file %r; through a link %r, a linked directory %r; typed address in home %r, outside %r; gui.open /tmp %s" % (t_real, t_link, t_dir, t_copy, t_base, e_tmp))
+
+    # --- numbers in an input request stay numbers within their range
+    errs = [ag.call("gui.input", **kw).get("error") for kw in (
+        dict(action="move", x=-5, y=10), dict(action="click", x=10, y=10, count=100000), dict(action="click", x=10, y=10, button=-1),
+        dict(action="scroll", x=-1, y=5, dy=1), dict(action="scroll", dy=1e9))]
+    okc = ag.call("gui.input", action="click", x=10, y=10, count=3).get("ok")
+    R.check(S, "pointer input outside its ranges is refused", errs == ["bad-request"] * 5 and okc is True, "%s; a triple click: %s" % (errs, okc))
+
+    # --- typing the Agent began does not run on into the person's turn
+    ensure_site(ag)  # the environment was restarted above: its test site with it
+    ag.ok("gui.open", url="http://127.0.0.1:8000/cjk.html")
+    ag.wait_title(r"^cjk-empty", 15)
+    ag.ok("gui.input", action="click", x=640, y=200)  # into the text field
+    total = 2000
+    rid = s.probe(ag.pkg, {"op": "gui.input", "agent": "main", "action": "type", "text": "a" * total}, wait=False)
+    time.sleep(6)
+    t0 = time.time()
+    sys_call({"op": "sys.takeover", "agentId": aid})
+    took = time.time() - t0
+    r = s.result(rid, 40)
+    time.sleep(3)
+    sys_call({"op": "sys.handback", "agentId": aid})
+    seen = []
+
+    def count():
+        ts = ag.titles()
+        seen.append([t[:24] for t in ts])
+        return max([len(t) - len("cjk: - Chromium") for t in ts if t.startswith("cjk:")] or [0])
+    n1 = count()
+    time.sleep(4)
+    n2 = count()
+    R.check(S, "typing the Agent began stops when the person takes control", r.get("error") == "user-controlled" and 0 < n1 == n2 < total and took < 8,
+            "typing request: %s; %d of %d characters arrived, %d a few seconds later; control was given after %.1f s; windows %s"
+            % (r.get("error") or r.get("ok"), n1, total, n2, took, seen[-1]))
+
+    # --- consent: only from the screen, and not again and again
+    r = s.probe("org.sar.probe.a", {"op": "consent.request", "agent": "sec-bg", "waitMs": 3000}, mode="bg", timeout=40)
+    prompt = s.find_text("Allow", timeout=3, pkg="org.sar.system")
+    R.check(S, "an app in the background cannot raise the consent prompt", r.get("error") == "not-in-foreground" and not prompt, "%s; prompt on screen: %s" % (r.get("error") or r.get("decision"), bool(prompt)))
+    nag = Ag("org.sar.probe.a", "sec-nag")
+    d1, _ = s.consent(nag.pkg, nag.name, "Don’t allow")
+    time.sleep(1)
+    d2, _ = s.consent(nag.pkg, nag.name, "Don’t allow")
+    time.sleep(1)
+    r3 = s.probe(nag.pkg, {"op": "consent.request", "agent": nag.name, "waitMs": 3000})
+    prompt = s.find_text("Allow", timeout=3, pkg="org.sar.system")
+    R.check(S, "after two refusals the prompt does not come straight back",
+            [d1.get("decision"), d2.get("decision"), r3.get("decision")] == ["denied"] * 3 and r3.get("retryAfterMs", 0) > 0 and not prompt,
+            "%s %s %s retryAfterMs=%s; prompt on screen: %s" % (d1.get("decision"), d2.get("decision"), r3.get("decision"), r3.get("retryAfterMs"), bool(prompt)))
+    # the wait is the app's, not the Agent name's: asking under a new name shows nothing either
+    r4 = s.probe(nag.pkg, {"op": "consent.request", "agent": "sec-nag2", "waitMs": 3000})
+    prompt = s.find_text("Allow", timeout=3, pkg="org.sar.system")
+    R.check(S, "another Agent name does not get the app a fresh prompt", r4.get("decision") != "allowed" and r4.get("retryAfterMs", 0) > 0 and not prompt,
+            "%s retryAfterMs=%s; prompt on screen: %s" % (r4.get("decision") or r4.get("error"), r4.get("retryAfterMs"), bool(prompt)))
+    time.sleep(r4.get("retryAfterMs", 30000) / 1000.0 + 1.5)  # the wait runs out
+    twice = Ag("org.sar.probe.a", "sec-twice")
+    s.probe(twice.pkg, {"op": "consent.request", "agent": twice.name, "waitMs": 60000}, wait=False)
+    first = s.find_text("Allow", timeout=30, pkg="org.sar.system")
+    # The harness brings the probe app to the front to send a request, which puts it over the open prompt (a real
+    # app is behind its prompt). Asked again after a few seconds, the prompt is shown again on top; asked again
+    # sooner, the open prompt is left as it is.
+    time.sleep(6)
+    rid2 = s.probe(twice.pkg, {"op": "consent.request", "agent": twice.name, "waitMs": 60000}, wait=False)
+    time.sleep(4)
+    hit = s.find_text("Allow", timeout=20, pkg="org.sar.system")
+    if hit:
+        s.sh("input tap %d %d" % (hit[0], hit[1]))
+    r = s.result(rid2, 30) if hit else {}
+    R.check(S, "asking again while the prompt is open leaves one prompt, and it still works", bool(first) and bool(hit) and r.get("decision") == "allowed",
+            "first prompt %s, prompt after asking again %s, answer %s" % (bool(first), bool(hit), r.get("decision")))
+    home()
+
+    # --- the delete confirmation is a system dialog too: only for an app on screen
+    r = s.probe(twice.pkg, {"op": "delete", "agent": twice.name, "waitMs": 3000}, mode="bg", timeout=40)
+    shown = s.find_text("Delete permanently", timeout=3, pkg="org.sar.system")
+    rid = s.probe(twice.pkg, {"op": "delete", "agent": twice.name, "waitMs": 40000}, wait=False)
+    hit = s.find_text("Cancel", timeout=30, pkg="org.sar.system")
+    if hit:
+        s.sh("input tap %d %d" % (hit[0], hit[1]))
+    r2 = s.result(rid, 30) if hit else {}
+    R.check(S, "a delete confirmation cannot be raised from the background, and works from the screen",
+            r.get("error") == "not-in-foreground" and not shown and bool(hit) and r2.get("deleted") is False and agent_rec(twice.pkg, twice.name) is not None,
+            "from the background: %s, dialog on screen: %s; from the screen: dialog %s, Cancel -> deleted=%s" % (r.get("error") or r.get("ok"), bool(shown), bool(hit), r2.get("deleted")))
+    home()
+
+    # --- work left in the background is visible and ends with Force stop
+    bg = Ag("org.sar.probe.a", "sec-bgwork")
+    allowed(bg)
+    bg.ok("exec", cmd="nohup setsid sleep 4000 >/dev/null 2>&1 &", timeout=180)
+    time.sleep(1)
+    state = bg.ok("status")["state"]
+    uid = env_uid(bg.rec)
+    before = s.sh("pgrep -u %d sleep | wc -l" % uid).strip()
+    s.sh("am force-stop org.sar.probe.a")
+    time.sleep(6)
+    after = s.sh("pgrep -u %d sleep | wc -l" % uid).strip()
+    R.check(S, "work left in the background shows as running and ends with Force stop", state == "running" and before == "1" and after == "0",
+            "state %s; processes %s -> %s" % (state, before, after))
+    for name in ("sec-bg", "sec-nag", "sec-nag2", "sec-twice", "sec-bgwork"):
+        x = agent_rec("org.sar.probe.a", name)
+        if x:
+            sys_call({"op": "sys.delete", "agentId": x["id"], "confirmed": True})
 
 
 def reboot(update=False):
@@ -973,15 +1203,15 @@ def reboot(update=False):
 
 def system_update():
     """A system update: the same device (AVD, user data kept) boots a newer system image whose runtime is a new
-    build (version 1.2.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
+    build (version 1.3.1-update). Needs SAR_AVD (the AVD name) and SAR_PORT; the update image is built once."""
     avd, port = os.environ.get("SAR_AVD"), os.environ.get("SAR_PORT", SERIAL_PORT())
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if os.environ.get("SAR_INSTALL") == "module":
         # a root-module install updates by installing a newer module and rebooting (the system image is untouched)
-        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.2.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
+        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.3.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
         z = subprocess.run([os.path.join(root, "module/build-module.sh")], check=True, capture_output=True, text=True,
                            env=dict(os.environ, SAR_MODULE_SARD=os.path.join(root, "out/sard-update"),
-                                    SAR_MODULE_VERSION="1.2.1-update")).stdout.strip().splitlines()[-1]
+                                    SAR_MODULE_VERSION="1.3.1-update")).stdout.strip().splitlines()[-1]
         s.adb("push", z, "/data/local/tmp/sar-module-update.zip")
         s.sh("su -c 'magisk --install-module /data/local/tmp/sar-module-update.zip'")
         s.sh("reboot")
@@ -995,7 +1225,7 @@ def system_update():
     api = os.environ.get("SAR_API", "34")  # the update keeps the device's Android version
     img = os.path.join(sdk, "system-images/android-%s" % api, tag, "arm64-v8a")
     if not os.path.exists(img):
-        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.2.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
+        subprocess.run("cd %s/sard && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.Version=1.3.1-update' -o ../out/sard-update ." % root, shell=True, check=True)
         subprocess.run([sys.executable, os.path.join(root, "image/make-system-image.py"), "--out", img,
                         "--stock", os.path.join(sdk, "system-images/android-%s/default/arm64-v8a" % api),
                         "--sard", os.path.join(root, "out/sard-update")], check=True, capture_output=True)
@@ -1033,7 +1263,7 @@ def SERIAL_PORT():
 
 
 def unlock(pin):
-    for _ in range(3):
+    for _ in range(8):  # after a cold boot the lock screen may not take input yet: keep trying for about a minute
         s.sh("input keyevent KEYCODE_WAKEUP; sleep 1; input swipe 540 1800 540 600 200")
         time.sleep(2)
         s.sh("input text %s; input keyevent KEYCODE_ENTER" % pin)
@@ -1195,6 +1425,7 @@ ORDER = [
     ("A-FORCE", a_force), ("A-DEDUP", a_dedup), ("A-GUI-NET", a_gui_net), ("A-GUI-FORM", a_gui_form),
     ("A-GUI-CJK", a_gui_cjk), ("A-GUI-FILES", a_gui_files), ("A-GUI-ATTACH", a_gui_attach), ("A-GUI-CRASH", a_gui_crash),
     ("A-GUI-TAKEOVER", a_gui_takeover), ("A-GUI-SCREEN", a_gui_screen), ("A-ISO", a_iso), ("A-GUI-ISO", a_gui_iso),
+    ("A-SEC", a_sec),
     ("A-PERM", a_perm), ("A-NET", a_net), ("A-VPN", a_vpn), ("A-SCREEN", a_screen), ("A-RES", a_res), ("A-STORAGE", a_storage),
     ("A-REV", a_rev), ("A-DEL", a_del), ("A-REBOOT", a_reboot), ("A-UPDATE", lambda: a_reboot(update=True)),
     ("A-PROFILE", a_profile), ("A-UNIN", a_unin),

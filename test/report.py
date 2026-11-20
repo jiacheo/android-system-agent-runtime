@@ -43,6 +43,7 @@ TRACE = OrderedDict([
     ("A-GUI-ATTACH", ("Reattach to the same graphical session after app crash", "FR-GUI-08, FR-GUI-16, FR-REC-06, FR-REC-07")),
     ("A-GUI-CRASH", ("Browser and display-session crash: visible, recoverable, no replay", "FR-GUI-17, FR-GUI-18, FR-REC-03, FR-REC-04")),
     ("A-GUI-TAKEOVER", ("Takeover and revoke block further Agent input", "FR-GUI-10, FR-GUI-13, FR-GUI-14, FR-GUI-19, FR-REV-01")),
+    ("A-SEC", ("Attacks on the runtime itself: injection, planted links, network side doors, consent abuse", "FR-ISO-01, FR-ISO-06, FR-GUI-11, FR-AUTH-05, FR-RUN-07")),
 ])
 
 
@@ -66,7 +67,7 @@ def main():
     total = sum(len(v[1]) for v in best.values())
     failed = sum(1 for v in best.values() for r in v[1] if not r[1])
     lines.append("# System Agent Runtime: acceptance results\n")
-    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-v11` (Android 14, runtime 1.2.0; full run from a factory reset). The same build also passed the full suite on Android 15, 16 and 17, see “Results by Android version”, and installed as a root module on a rooted Android 14 emulator, see “Installed as a root module”. The table below is the Android 14 run, "
+    lines.append("Device: Android emulator 37.2, AVD on the System Agent Runtime system image `sar-sec6` (Android 14, runtime 1.3.0; full run from a factory reset). The same build also passed the full suite on Android 15, 16 and 17, see “Results by Android version”, and installed as a root module on a rooted Android 14 emulator, see “Installed as a root module”. The table below is the Android 14 run, "
                  "built from the AOSP Android 14 arm64 `default` image `%s`. Generated %s by `test/report.py` "
                  "from the JSON result files in `test/out/` (not committed).\n" % (device, time.strftime("%Y-%m-%d")))
     lines.append("**%d checks, %d failed.** Each row lists the checks that ran for a scenario. Every check is a real "

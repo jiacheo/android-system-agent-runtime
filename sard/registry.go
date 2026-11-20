@@ -93,7 +93,9 @@ func (a *Agent) event(kind, reason string) Event {
 // system UIDs (app id below 10000) through its allow-list chains: Doze, standby and, from Android 15, the
 // BACKGROUND chain. An app-range UID that ActivityManager never tracks can never be allow-listed there, so its
 // packets are dropped at socket egress. A device whose vendor AIDs use this block moves it with
-// persist.sar.uid_base (2900..9500). Two UIDs per environment, index below 250.
+// persist.sar.uid_base (5000..9490: above Android's own system and network IDs, below the special IDs at 9997).
+// Two UIDs per environment, index below 250. An environment whose UIDs something else on the device already runs
+// as is refused (ensureUp).
 const (
 	defaultUIDBase = 5000
 	legacyUIDBase  = 70000 // runtime 1.0 (Android 14 only); volumes created then are re-owned on mount
@@ -105,7 +107,7 @@ var uidBaseVal int
 func uidBase() int {
 	uidBaseOnce.Do(func() {
 		uidBaseVal = defaultUIDBase
-		if b, err := strconv.Atoi(sysprop("persist.sar.uid_base", "")); err == nil && b >= 2900 && b+2*250 < 10000 {
+		if b, err := strconv.Atoi(sysprop("persist.sar.uid_base", "")); err == nil && b >= 5000 && b+2*250 <= 9990 {
 			uidBaseVal = b
 		}
 	})

@@ -18,6 +18,7 @@ import java.util.function.Consumer;
 public class DeleteActivity extends Activity {
     private boolean sent;
     private String id;
+    static final java.util.Map<String, DeleteActivity> open = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override
     protected void onCreate(Bundle b) {
@@ -26,6 +27,10 @@ public class DeleteActivity extends Activity {
         setContentView(R.layout.dialog_delete);
         fitWidth(this, getWindow());
         id = getIntent().getStringExtra("agentId");
+        // one confirmation per Agent: an app asking again gets a fresh one in place of the earlier one
+        if (id == null) { sent = true; finish(); return; }
+        DeleteActivity earlier = open.put(id, this);
+        if (earlier != null && earlier != this) { earlier.sent = true; earlier.finish(); }
         bind(this, getWindow().getDecorView(), getIntent().getStringExtra("appLabel"), getIntent().getStringExtra("agent"), ok -> {
             sent = true;
             send(id, ok);
@@ -36,6 +41,7 @@ public class DeleteActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (!sent && isFinishing()) send(id, false);
+        if (id != null) open.remove(id, this);
         super.onDestroy();
     }
 

@@ -60,8 +60,10 @@ public class ViewerActivity extends Activity {
         render();
     }
 
-    @Override protected void onResume() { super.onResume(); running = true; poll(); }
-    @Override protected void onPause() { running = false; super.onPause(); }
+    private final Runnable pollAgain = this::poll;
+
+    @Override protected void onResume() { super.onResume(); running = true; main.removeCallbacks(pollAgain); poll(); }
+    @Override protected void onPause() { running = false; main.removeCallbacks(pollAgain); super.onPause(); }
 
     private void sendText() {
         String t = input.getText().toString();
@@ -99,7 +101,7 @@ public class ViewerActivity extends Activity {
                             R.color.m3_error_container, R.color.m3_on_error_container);
                 });
             }
-            main.postDelayed(this::poll, 900);
+            main.post(() -> { main.removeCallbacks(pollAgain); if (running) main.postDelayed(pollAgain, 900); });
         }).start();
     }
 

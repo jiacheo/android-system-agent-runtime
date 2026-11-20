@@ -230,22 +230,30 @@ func readLogTail(path string, n int64) ([]byte, int64) {
 
 // ---- PTY ----
 
-func openPTY() (master *os.File, slavePath string, err error) {
-	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+// openPTY opens a terminal pair in the devpts instance of the filesystem view rooted at root (an environment's
+// /proc/<anchor>/root): the terminal then exists inside that environment, as /dev/pts/<n>, and uses none of the
+// phone's own terminals.
+func openPTY(root string) (master, slave *os.File, err error) {
+	m, err := os.OpenFile(root+"/dev/pts/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	var n uint32
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&n))); e != 0 {
 		m.Close()
-		return nil, "", e
+		return nil, nil, e
 	}
 	var unlock int32
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); e != 0 {
 		m.Close()
-		return nil, "", e
+		return nil, nil, e
 	}
-	return m, fmt.Sprintf("/dev/pts/%d", n), nil
+	sl, err := os.OpenFile(fmt.Sprintf("%s/dev/pts/%d", root, n), os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		m.Close()
+		return nil, nil, err
+	}
+	return m, sl, nil
 }
 
 func setWinsize(f *os.File, cols, rows int) {
